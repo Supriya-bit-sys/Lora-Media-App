@@ -1,10 +1,13 @@
 package com.example.lora_voice_app
 
+import android.content.Intent
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.plugin.common.MethodChannel
@@ -18,6 +21,9 @@ import org.opencv.imgproc.Imgproc
 import org.opencv.photo.Photo
 
 class MainActivity : FlutterActivity() {
+    // Realtime gain is handled in Dart before playPcm to avoid double amplification.
+    private val realtimeGain = 1.0f
+    private val backgroundGuardChannel = "com.example.lora_voice_app/background_guard"
 
     companion object {
         private var openCvReady: Boolean = false
@@ -63,7 +69,25 @@ class MainActivity : FlutterActivity() {
         if (realtimeTrack == null) {
             startRealtimePlayback()
         }
-        realtimeTrack?.write(pcm, 0, pcm.size)
+        val boosted = boostPcm16Le(pcm, realtimeGain)
+        realtimeTrack?.write(boosted, 0, boosted.size)
+    }
+
+    private fun boostPcm16Le(pcm: ByteArray, gain: Float): ByteArray {
+        if (pcm.isEmpty()) return pcm
+        val out = ByteArray(pcm.size)
+        var i = 0
+        while (i + 1 < pcm.size) {
+            val lo = pcm[i].toInt() and 0xFF
+            val hi = pcm[i + 1].toInt()
+            val sample = ((hi shl 8) or lo).toShort().toInt()
+
+            val amplified = (sample * gain).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            out[i] = (amplified and 0xFF).toByte()
+            out[i + 1] = ((amplified shr 8) and 0xFF).toByte()
+            i += 2
+        }
+        return out
     }
 
     private fun stopRealtimePlayback() {
@@ -75,6 +99,21 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         openCvReady = OpenCVLoader.initDebug()
+    }
+
+    private fun startBackgroundGuard() {
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val intent = BackgroundGuardService.startIntent(this)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(intent)
+        } else {
+            startService(intent)
+        }
+    }
+
+    private fun stopBackgroundGuard() {
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        stopService(BackgroundGuardService.stopIntent(this))
     }
 
     private fun resizeKeepAspect(src: Mat, maxDimension: Int): Mat {
@@ -313,9 +352,27 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            backgroundGuardChannel
+        ).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "startGuard" -> {
+                    startBackgroundGuard()
+                    result.success(null)
+                }
+                "stopGuard" -> {
+                    stopBackgroundGuard()
+                    result.success(null)
+                }
+                else -> result.notImplemented()
+            }
+        }
     }
 
     override fun onDestroy() {
+        stopBackgroundGuard()
         stopRealtimePlayback()
         super.onDestroy()
     }

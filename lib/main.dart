@@ -19,8 +19,192 @@ import 'package:audioplayers/audioplayers.dart';
 enum MediaMode {
   idle,
   recording,
-  ptt,
   image,
+}
+
+class _TransportPacket {
+  const _TransportPacket({
+    required this.type,
+    required this.header,
+    required this.payload,
+  });
+
+  final int type;
+  final Uint8List header;
+  final Uint8List payload;
+}
+
+class _PacketReader {
+  _PacketReader(this.bytes);
+
+  final Uint8List bytes;
+  int _offset = 0;
+
+  int readUint8() => bytes[_offset++];
+
+  int readUint16() {
+    final value = bytes[_offset] | (bytes[_offset + 1] << 8);
+    _offset += 2;
+    return value;
+  }
+
+  int readUint32() {
+    final value = bytes[_offset] |
+        (bytes[_offset + 1] << 8) |
+        (bytes[_offset + 2] << 16) |
+        (bytes[_offset + 3] << 24);
+    _offset += 4;
+    return value & 0xFFFFFFFF;
+  }
+
+  int readUint64() {
+    var value = 0;
+    for (int i = 0; i < 8; i++) {
+      value |= bytes[_offset + i] << (8 * i);
+    }
+    _offset += 8;
+    return value;
+  }
+
+  String readString8() {
+    final length = readUint8();
+    final out = utf8.decode(bytes.sublist(_offset, _offset + length));
+    _offset += length;
+    return out;
+  }
+}
+
+class _GatewayPeer {
+  const _GatewayPeer({
+    required this.id,
+    required this.name,
+    required this.attached,
+    required this.keyKnown,
+    required this.selected,
+  });
+
+  final int id;
+  final String name;
+  final bool attached;
+  final bool keyKnown;
+  final bool selected;
+}
+
+const int _gatewayTransportMagicLo = 0xB5;
+const int _gatewayTransportMagicHi = 0x62;
+const int _gatewayTransportVersion = 1;
+const int _gatewayTransportPrefixBytes = 11;
+const int _gatewayPacketDiscoverReq = 18;
+const int _gatewayPacketPeerItem = 19;
+const int _gatewayPacketPeerDone = 20;
+const int _gatewayPacketSelectPeerReq = 21;
+const int _gatewayPacketSelectPeerResp = 22;
+const int _gatewayPacketStatus = 23;
+
+Uint8List _gatewayString8(String value) {
+  final bytes = utf8.encode(value);
+  if (bytes.length > 255) {
+    throw ArgumentError("string too long for transport header");
+  }
+  return Uint8List.fromList([bytes.length, ...bytes]);
+}
+
+int _gatewayCrc32(List<int> bytes) {
+  const int polynomial = 0xEDB88320;
+  int crc = 0xFFFFFFFF;
+  for (final b in bytes) {
+    crc ^= (b & 0xFF);
+    for (int i = 0; i < 8; i++) {
+      crc = (crc & 1) != 0 ? ((crc >> 1) ^ polynomial) : (crc >> 1);
+    }
+  }
+  return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+}
+
+Uint8List _buildGatewayTransportPacket({
+  required int type,
+  Uint8List? header,
+  Uint8List? payload,
+}) {
+  final headerBytes = header ?? Uint8List(0);
+  final payloadBytes = payload ?? Uint8List(0);
+  final crcInput = BytesBuilder(copy: false)
+    ..add([
+      _gatewayTransportVersion,
+      type,
+      headerBytes.length,
+      payloadBytes.length & 0xFF,
+      (payloadBytes.length >> 8) & 0xFF,
+    ])
+    ..add(headerBytes)
+    ..add(payloadBytes);
+  final crc = _gatewayCrc32(crcInput.takeBytes());
+
+  return Uint8List.fromList([
+    _gatewayTransportMagicLo,
+    _gatewayTransportMagicHi,
+    _gatewayTransportVersion,
+    type,
+    headerBytes.length,
+    payloadBytes.length & 0xFF,
+    (payloadBytes.length >> 8) & 0xFF,
+    crc & 0xFF,
+    (crc >> 8) & 0xFF,
+    (crc >> 16) & 0xFF,
+    (crc >> 24) & 0xFF,
+    ...headerBytes,
+    ...payloadBytes,
+  ]);
+}
+
+_TransportPacket? _decodeGatewayTransportPacket(Uint8List packetBytes) {
+  if (packetBytes.length < _gatewayTransportPrefixBytes) return null;
+  if (packetBytes[0] != _gatewayTransportMagicLo ||
+      packetBytes[1] != _gatewayTransportMagicHi) {
+    return null;
+  }
+
+  final version = packetBytes[2];
+  final type = packetBytes[3];
+  final headerLen = packetBytes[4];
+  final payloadLen = packetBytes[5] | (packetBytes[6] << 8);
+  final expectedTotal = _gatewayTransportPrefixBytes + headerLen + payloadLen;
+  if (version != _gatewayTransportVersion || packetBytes.length != expectedTotal) {
+    return null;
+  }
+
+  final expectedCrc = packetBytes[7] |
+      (packetBytes[8] << 8) |
+      (packetBytes[9] << 16) |
+      (packetBytes[10] << 24);
+  final crcInput = BytesBuilder(copy: false)
+    ..add(packetBytes.sublist(2, 7))
+    ..add(packetBytes.sublist(
+      _gatewayTransportPrefixBytes,
+      _gatewayTransportPrefixBytes + headerLen,
+    ))
+    ..add(packetBytes.sublist(
+      _gatewayTransportPrefixBytes + headerLen,
+      expectedTotal,
+    ));
+  if (_gatewayCrc32(crcInput.takeBytes()) != expectedCrc) {
+    return null;
+  }
+
+  final headerStart = _gatewayTransportPrefixBytes;
+  final payloadStart = headerStart + headerLen;
+  return _TransportPacket(
+    type: type,
+    header: Uint8List.sublistView(packetBytes, headerStart, payloadStart),
+    payload: Uint8List.sublistView(packetBytes, payloadStart, expectedTotal),
+  );
+}
+
+String _conversationIdFor({
+  required String deviceId,
+  required int peerId,
+}) {
+  return "gateway:$deviceId|peer:$peerId";
 }
 
 
@@ -229,7 +413,9 @@ class _ScanScreenState extends State<ScanScreen> {
                       subtitle: Text(r.device.remoteId.str),
                       onTap: () => Navigator.push(
                         context,
-                        MaterialPageRoute(builder: (_) => ChatScreen(device: r.device)),
+                        MaterialPageRoute(
+                          builder: (_) => GatewayPeerScreen(device: r.device),
+                        ),
                       ),
                     );
                   },
@@ -248,30 +434,568 @@ class _ScanScreenState extends State<ScanScreen> {
   }
 }
 
+class GatewayPeerScreen extends StatefulWidget {
+  const GatewayPeerScreen({required this.device, super.key});
+
+  final BluetoothDevice device;
+
+  @override
+  State<GatewayPeerScreen> createState() => _GatewayPeerScreenState();
+}
+
+class _GatewayPeerScreenState extends State<GatewayPeerScreen> {
+  BluetoothCharacteristic? _targetChar;
+  StreamSubscription<List<int>>? _notifySubscription;
+  StreamSubscription<BluetoothConnectionState>? _connectionSubscription;
+  final List<int> _incomingPacketBuffer = [];
+  final List<_GatewayPeer> _peers = [];
+  final Completer<void> _readyCompleter = Completer<void>();
+  Completer<List<_GatewayPeer>>? _discoverCompleter;
+  Completer<_GatewayPeer?>? _selectCompleter;
+  bool _isReady = false;
+  bool _isDiscovering = false;
+  int? _selectedPeerId;
+  String? _selectedPeerName;
+  bool _disconnectOnDispose = true;
+  bool _ownsConnection = false;
+  Future<void> _writeQueue = Future.value();
+
+  @override
+  void initState() {
+    super.initState();
+    _initConnection();
+  }
+
+  @override
+  void dispose() {
+    _notifySubscription?.cancel();
+    _connectionSubscription?.cancel();
+    if (_disconnectOnDispose && _ownsConnection) {
+      widget.device.disconnect();
+    }
+    super.dispose();
+  }
+
+  Future<void> _initConnection() async {
+    _connectionSubscription = widget.device.connectionState.listen((state) {
+      if (!mounted) return;
+      setState(() {
+        _isReady = state == BluetoothConnectionState.connected && _targetChar != null;
+      });
+    });
+
+    try {
+      final state = await widget.device.connectionState.first;
+      if (state != BluetoothConnectionState.connected) {
+        await widget.device.connect(autoConnect: false);
+        _ownsConnection = true;
+      }
+      await widget.device.requestMtu(247);
+      final services = await widget.device.discoverServices();
+
+      for (final service in services) {
+        if (service.uuid.toString().toLowerCase() !=
+            "12345678-1234-1234-1234-1234567890ab") {
+          continue;
+        }
+        for (final characteristic in service.characteristics) {
+          if (characteristic.uuid.toString().toLowerCase() !=
+              "abcd1234-5678-1234-5678-abcdef123456") {
+            continue;
+          }
+          _targetChar = characteristic;
+          await characteristic.setNotifyValue(true);
+          _notifySubscription = characteristic.onValueReceived.listen(_onNotifyData);
+        }
+      }
+    } finally {
+      if (!_readyCompleter.isCompleted) {
+        _readyCompleter.complete();
+      }
+      if (mounted) {
+        setState(() {
+          _isReady = _targetChar != null;
+        });
+      }
+    }
+  }
+
+  Future<void> _writeTransportPacket(Uint8List packet) async {
+    _writeQueue = _writeQueue.then((_) async {
+      if (_targetChar == null) return;
+      int offset = 0;
+      while (offset < packet.length) {
+        final end = (offset + 230 > packet.length) ? packet.length : offset + 230;
+        final chunk = Uint8List.sublistView(packet, offset, end);
+        await _targetChar!.write(chunk, withoutResponse: false);
+        offset = end;
+      }
+    });
+    await _writeQueue;
+  }
+
+  Future<void> _onNotifyData(List<int> data) async {
+    _incomingPacketBuffer.addAll(data);
+
+    while (true) {
+      if (_incomingPacketBuffer.length < _gatewayTransportPrefixBytes) return;
+
+      if (_incomingPacketBuffer[0] != _gatewayTransportMagicLo ||
+          _incomingPacketBuffer[1] != _gatewayTransportMagicHi) {
+        _incomingPacketBuffer.removeAt(0);
+        continue;
+      }
+
+      final headerLen = _incomingPacketBuffer[4];
+      final payloadLen = _incomingPacketBuffer[5] | (_incomingPacketBuffer[6] << 8);
+      final totalLen = _gatewayTransportPrefixBytes + headerLen + payloadLen;
+      if (totalLen <= 0 || totalLen > 8192) {
+        _incomingPacketBuffer.clear();
+        return;
+      }
+      if (_incomingPacketBuffer.length < totalLen) return;
+
+      final packetBytes = Uint8List.fromList(
+        _incomingPacketBuffer.sublist(0, totalLen),
+      );
+      _incomingPacketBuffer.removeRange(0, totalLen);
+      final packet = _decodeGatewayTransportPacket(packetBytes);
+      if (packet == null) continue;
+      await _handleGatewayPacket(packet);
+    }
+  }
+
+  Future<void> _handleGatewayPacket(_TransportPacket packet) async {
+    final reader = _PacketReader(packet.header);
+    switch (packet.type) {
+      case _gatewayPacketPeerItem:
+        await _handleGatewayPeerItem(
+          id: reader.readUint8(),
+          flags: reader.readUint8(),
+          name: reader.readString8(),
+        );
+        return;
+      case _gatewayPacketPeerDone:
+        await _handleGatewayPeerDone(reader.readUint8());
+        return;
+      case _gatewayPacketSelectPeerResp:
+        await _handleGatewaySelectPeerResp(
+          id: reader.readUint8(),
+          flags: reader.readUint8(),
+          name: reader.readString8(),
+        );
+        return;
+      case _gatewayPacketStatus:
+        await _handleGatewayStatus(
+          flags: reader.readUint8(),
+          selectedPeerId: reader.readUint8(),
+          name: reader.readString8(),
+        );
+        return;
+    }
+  }
+
+  Future<void> _handleGatewayPeerItem({
+    required int id,
+    required int flags,
+    required String name,
+  }) async {
+    final peer = _GatewayPeer(
+      id: id,
+      name: name.isEmpty ? "Peer $id" : name,
+      attached: (flags & 0x01) != 0,
+      keyKnown: (flags & 0x02) != 0,
+      selected: (flags & 0x04) != 0,
+    );
+    _peers.removeWhere((item) => item.id == id);
+    _peers.add(peer);
+    _peers.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    if (peer.selected) {
+      _selectedPeerId = peer.id;
+      _selectedPeerName = peer.name;
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _handleGatewayPeerDone(int count) async {
+    final completer = _discoverCompleter;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(List<_GatewayPeer>.from(_peers));
+    }
+  }
+
+  Future<void> _handleGatewaySelectPeerResp({
+    required int id,
+    required int flags,
+    required String name,
+  }) async {
+    final peer = _GatewayPeer(
+      id: id,
+      name: name.isEmpty ? "Peer $id" : name,
+      attached: (flags & 0x01) != 0,
+      keyKnown: (flags & 0x02) != 0,
+      selected: (flags & 0x04) != 0,
+    );
+    _peers.removeWhere((item) => item.id == id);
+    _peers.add(peer);
+    _peers.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    if (peer.selected) {
+      _selectedPeerId = peer.id;
+      _selectedPeerName = peer.name;
+    }
+    if (mounted) setState(() {});
+    final completer = _selectCompleter;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(peer.selected ? peer : null);
+    }
+  }
+
+  Future<void> _handleGatewayStatus({
+    required int flags,
+    required int selectedPeerId,
+    required String name,
+  }) async {
+    final hasSelection = (flags & 0x01) != 0;
+    _selectedPeerId = hasSelection ? selectedPeerId : null;
+    _selectedPeerName = hasSelection
+        ? (name.isEmpty ? "Peer $selectedPeerId" : name)
+        : null;
+    if (mounted) setState(() {});
+  }
+
+  Future<List<_GatewayPeer>> _discoverPeers() async {
+    await _readyCompleter.future;
+    _peers.clear();
+    if (mounted) {
+      setState(() {
+        _isDiscovering = true;
+      });
+    }
+    _discoverCompleter = Completer<List<_GatewayPeer>>();
+    await _writeTransportPacket(
+      _buildGatewayTransportPacket(type: _gatewayPacketDiscoverReq),
+    );
+
+    try {
+      return await _discoverCompleter!.future.timeout(const Duration(seconds: 8));
+    } on TimeoutException {
+      if (!_discoverCompleter!.isCompleted) {
+        _discoverCompleter!.complete(List<_GatewayPeer>.from(_peers));
+      }
+      return List<_GatewayPeer>.from(_peers);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isDiscovering = false;
+        });
+      }
+    }
+  }
+
+  Future<_GatewayPeer?> _selectPeer(_GatewayPeer peer) async {
+    await _readyCompleter.future;
+    _selectCompleter = Completer<_GatewayPeer?>();
+    await _writeTransportPacket(
+      _buildGatewayTransportPacket(
+        type: _gatewayPacketSelectPeerReq,
+        header: Uint8List.fromList([peer.id & 0xFF]),
+      ),
+    );
+    try {
+      return await _selectCompleter!.future.timeout(const Duration(seconds: 8));
+    } on TimeoutException {
+      return null;
+    }
+  }
+
+  Future<void> _discoverAndRefresh() async {
+    final peers = await _discoverPeers();
+    if (!mounted) return;
+    if (peers.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("No LoRa peers found in range")),
+      );
+    }
+  }
+
+  Future<void> _openChat(_GatewayPeer peer) async {
+    final selected = await _selectPeer(peer);
+    if (!mounted) return;
+    if (selected == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("Unable to select this peer")),
+      );
+      return;
+    }
+    _disconnectOnDispose = false;
+    await Navigator.of(context).pushReplacement(
+      MaterialPageRoute(
+        builder: (_) => ChatScreen(
+          device: widget.device,
+          initialPeerId: selected.id,
+          initialPeerName: selected.name,
+        ),
+      ),
+    );
+    if (!mounted) return;
+    setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final gatewayName = widget.device.platformName.isEmpty
+        ? "LoRa Gateway"
+        : widget.device.platformName;
+    return Scaffold(
+      appBar: AppBar(
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(gatewayName),
+            Text(
+              _isReady ? "Gateway ready" : "Connecting...",
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ],
+        ),
+      ),
+      body: Column(
+        children: [
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(16),
+            color: Colors.blueGrey.shade50,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  _selectedPeerId == null
+                      ? "No LoRa peer selected"
+                      : "Current peer: ${_selectedPeerName ?? "Peer $_selectedPeerId"}",
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  _isReady ? "Gateway connected" : "Connecting to gateway...",
+                  style: TextStyle(
+                    color: _isReady ? Colors.green.shade700 : Colors.orange.shade700,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: _isReady && !_isDiscovering ? _discoverAndRefresh : null,
+                icon: const Icon(Icons.radar),
+                label: Text(_isDiscovering ? "Discovering..." : "Discover LoRa Peers"),
+              ),
+            ),
+          ),
+          Expanded(
+            child: _peers.isEmpty
+                ? Center(
+                    child: Text(
+                      _isDiscovering
+                          ? "Searching for nearby LoRa peers..."
+                          : "Tap discover to find peers in LoRa range.",
+                    ),
+                  )
+                : ListView.separated(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                    itemCount: _peers.length,
+                    separatorBuilder: (_, __) => const Divider(height: 1),
+                    itemBuilder: (context, index) {
+                      final peer = _peers[index];
+                      final subtitle = peer.attached
+                          ? (peer.keyKnown ? "Online now" : "Online, preparing secure chat")
+                          : "Found recently";
+                      return ListTile(
+                        contentPadding: const EdgeInsets.symmetric(vertical: 8),
+                        leading: CircleAvatar(
+                          child: Text(peer.name.isEmpty ? "?" : peer.name[0].toUpperCase()),
+                        ),
+                        title: Text(peer.name),
+                        subtitle: Text("ID ${peer.id} • $subtitle"),
+                        trailing: peer.selected
+                            ? const Icon(Icons.check_circle, color: Colors.green)
+                            : const Icon(Icons.chevron_right),
+                        onTap: () => _openChat(peer),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 // --- CHAT SCREEN ---
 class ChatScreen extends StatefulWidget {
   final BluetoothDevice device;
-  const ChatScreen({required this.device, super.key});
+  final int? initialPeerId;
+  final String? initialPeerName;
+  const ChatScreen({
+    required this.device,
+    this.initialPeerId,
+    this.initialPeerName,
+    super.key,
+  });
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
 }
 
 class _ChatScreenState extends State<ChatScreen> {
+  String get _conversationId {
+    final peerId = _selectedPeerId ?? widget.initialPeerId;
+    if (peerId == null) {
+      return _conversationIdFor(deviceId: widget.device.remoteId.str, peerId: 0);
+    }
+    return _conversationIdFor(deviceId: widget.device.remoteId.str, peerId: peerId);
+  }
+
+  String _conversationIdForPeer(int peerId) {
+    return _conversationIdFor(
+      deviceId: widget.device.remoteId.str,
+      peerId: peerId,
+    );
+  }
+
+  String get _incomingConversationId {
+    final peerId = _activeInboundPeerId ?? _selectedPeerId ?? widget.initialPeerId;
+    if (peerId == null) {
+      return _conversationIdForPeer(0);
+    }
+    return _conversationIdForPeer(peerId);
+  }
+
   bool _chunkInFlight = false;
   final Set<String> _earlyChunkAcks = {};
- Future<void> _transportCooldown() async {
+  bool _gatewayMediaReady = true;
+  Completer<void>? _gatewayMediaReadyCompleter;
+  Future<void> _transportCooldown() async {
   _log("transport cooldown");
 
   // allow BLE + LoRa buffers to flush
   await Future.delayed(
-      const Duration(milliseconds: 60));
+      const Duration(milliseconds: 180));
+}
+Future<void> _awaitGatewayMediaReady() async {
+  if (targetChar == null) {
+    _log("gateway media ready wait skipped: targetChar null");
+    return;
+  }
+
+  if (_gatewayMediaReady) {
+    _gatewayMediaReady = false;
+    return;
+  }
+
+  final completer = _gatewayMediaReadyCompleter ??= Completer<void>();
+  _log("waiting for gateway media ready");
+  await completer.future.timeout(const Duration(seconds: 20));
+  _gatewayMediaReady = false;
+}
+void _markGatewayMediaReady({String source = "gateway"}) {
+  _gatewayMediaReady = true;
+  final completer = _gatewayMediaReadyCompleter;
+  if (completer != null && !completer.isCompleted) {
+    completer.complete();
+  }
+  _gatewayMediaReadyCompleter = null;
+  _log("gateway media ready source=$source");
+}
+int _lastImageActivityMs = 0;
+void _markImageActivity(String reason) {
+  _lastImageActivityMs = DateTime.now().millisecondsSinceEpoch;
+  _log("image activity reason=$reason at=$_lastImageActivityMs");
+}
+Future<void> _audioStabilizationCooldown() async {
+  if (_lastImageActivityMs == 0) return;
+  const int minGapMs = 900;
+  final now = DateTime.now().millisecondsSinceEpoch;
+  final elapsed = now - _lastImageActivityMs;
+  if (elapsed >= minGapMs) return;
+
+  final waitMs = minGapMs - elapsed;
+  _log("audio settle wait=${waitMs}ms after image activity");
+  await Future.delayed(Duration(milliseconds: waitMs));
 }
 Uint8List _silentPcmFrame() {
   // 20ms @ 8kHz mono 16bit
   // 8000 samples/sec → 160 samples / 20ms
   // 160 samples × 2 bytes
   return Uint8List(320);
+}
+Uint8List _enhanceRecordedTxPcm(Uint8List pcmBytes) {
+  if (pcmBytes.length < 2 || pcmBytes.length.isOdd) return pcmBytes;
+
+  final inData = ByteData.sublistView(pcmBytes);
+  final outBytes = Uint8List(pcmBytes.length);
+  final outData = ByteData.sublistView(outBytes);
+  final sampleCount = pcmBytes.length ~/ 2;
+
+  double sumAbs = 0.0;
+  double peak = 0.0;
+
+  for (int i = 0; i < sampleCount; i++) {
+    final v = inData.getInt16(i * 2, Endian.little).abs().toDouble();
+    sumAbs += v;
+    if (v > peak) peak = v;
+  }
+
+  final avgAbs = sampleCount > 0 ? (sumAbs / sampleCount) : 0.0;
+  if (avgAbs < 70.0) return pcmBytes;
+
+  final peakHeadroom = peak > 0 ? (28000.0 / peak) : 1.0;
+  double gain = 6800.0 / (avgAbs + 1.0);
+  gain = gain.clamp(1.0, 1.55);
+  gain = gain.clamp(0.0, peakHeadroom);
+
+  for (int i = 0; i < sampleCount; i++) {
+    double v = inData.getInt16(i * 2, Endian.little).toDouble() * gain;
+
+    final av = v.abs();
+    if (av > 23500.0) {
+      final compressed = 23500.0 + ((av - 23500.0) / 6.0);
+      v = v.isNegative ? -compressed : compressed;
+    }
+
+    if (v > 32767) v = 32767;
+    if (v < -32768) v = -32768;
+    outData.setInt16(i * 2, v.round(), Endian.little);
+  }
+
+  return outBytes;
+}
+Uint8List _polishRecordedRxPcm(Uint8List pcmBytes) {
+  if (pcmBytes.length < 2 || pcmBytes.length.isOdd) return pcmBytes;
+
+  final inData = ByteData.sublistView(pcmBytes);
+  final outBytes = Uint8List(pcmBytes.length);
+  final outData = ByteData.sublistView(outBytes);
+  final sampleCount = pcmBytes.length ~/ 2;
+
+  for (int i = 0; i < sampleCount; i++) {
+    double v = inData.getInt16(i * 2, Endian.little).toDouble() * 1.12;
+
+    final av = v.abs();
+    if (av > 24000.0) {
+      final limited = 24000.0 + ((av - 24000.0) / 6.0);
+      v = v.isNegative ? -limited : limited;
+    }
+
+    if (v > 32767) v = 32767;
+    if (v < -32768) v = -32768;
+    outData.setInt16(i * 2, v.round(), Endian.little);
+  }
+
+  return outBytes;
 }
 
 MediaMode _mediaMode = MediaMode.idle;
@@ -291,16 +1015,360 @@ bool _canStart(MediaMode mode) {
   static const String _nativeImageFormat = "WEBP";
   static const String _logTag = "LORA_CHAT";
 
-  static const int _maxAllowedPackets = 120;
-  static const int _loraPayloadBytes = 150; // your effective chunk size
+  static const int _maxAllowedPackets = 80;
+  static const int _loraPayloadBytes = 80; // conservative chunk size for noisy links
+  static const int _bleBatchBytes = 200;
+  static const int _imageChunkSizeBytes = 140;
+  static const int _transportMagicLo = 0xB5;
+  static const int _transportMagicHi = 0x62;
+  static const int _transportVersion = 1;
+  static const int _transportPrefixBytes = 11;
+  static const int _packetTextMsg = 1;
+  static const int _packetTextAck = 2;
+  static const int _packetTextCnak = 3;
+  static const int _packetTextStart = 31;
+  static const int _packetTextChunk = 32;
+  static const int _packetTextDone = 33;
+  static const int _packetImageStart = 4;
+  static const int _packetImageChunk = 5;
+  static const int _packetImageDone = 6;
+  static const int _packetImageCack = 7;
+  static const int _packetImageCnak = 8;
+  static const int _packetImageDack = 9;
+  static const int _packetAudioChunk = 10;
+  static const int _packetAudioDone = 11;
+  static const int _packetAudioCack = 12;
+  static const int _packetAudioCnak = 13;
+  static const int _packetAudioDack = 14;
+  static const int _packetImageCnakBatch = 15;
+  static const int _packetAudioCnakBatch = 16;
+  static const int _packetRtStart = 15;
+  static const int _packetRtAudio = 16;
+  static const int _packetRtStop = 17;
+  static const int _packetGatewayDiscoverReq = 18;
+  static const int _packetGatewayPeerItem = 19;
+  static const int _packetGatewayPeerDone = 20;
+  static const int _packetGatewaySelectPeerReq = 21;
+  static const int _packetGatewaySelectPeerResp = 22;
+  static const int _packetGatewayStatus = 23;
+  static const int _packetGatewayMediaReady = 24;
+  static const int _packetGatewayInboundPeer = 25;
+  static const int _textChunkSizeBytes = 160;
   
   void _log(String message) {
     debugPrint("[$_logTag] $message");
   }
+  String _notificationTitle() {
+    final name = widget.device.platformName.trim();
+    return name.isEmpty ? "LoRa Chat" : name;
+  }
+  Future<void> _notifyIncoming(String body) async {
+    await NotificationService.instance.showMessage(
+      title: _notificationTitle(),
+      body: body,
+    );
+  }
+
+  Future<void> _handleInboundPeerPacket({
+    required int sourcePeerId,
+    required Uint8List payload,
+  }) async {
+    final innerPacket = _decodeTransportPacket(payload);
+    if (innerPacket == null) {
+      _log("inbound peer wrapper decode failed source=$sourcePeerId bytes=${payload.length}");
+      return;
+    }
+
+    final previousPeerId = _activeInboundPeerId;
+    _activeInboundPeerId = sourcePeerId;
+    _log(
+      "inbound peer packet source=$sourcePeerId "
+      "innerType=${innerPacket.type} bytes=${payload.length} "
+      "conversation=$_incomingConversationId",
+    );
+    try {
+      await _dispatchTransportPacket(innerPacket);
+    } finally {
+      _activeInboundPeerId = previousPeerId;
+    }
+  }
+  int _crc32(List<int> bytes) {
+    const int polynomial = 0xEDB88320;
+    int crc = 0xFFFFFFFF;
+    for (final b in bytes) {
+      crc ^= (b & 0xFF);
+      for (int i = 0; i < 8; i++) {
+        if ((crc & 1) != 0) {
+          crc = (crc >> 1) ^ polynomial;
+        } else {
+          crc = crc >> 1;
+        }
+      }
+    }
+    return (crc ^ 0xFFFFFFFF) & 0xFFFFFFFF;
+  }
+  int _crc32OfString(String value) {
+    return _crc32(utf8.encode(value));
+  }
+  Uint8List _u16Bytes(int value) =>
+      Uint8List.fromList([value & 0xFF, (value >> 8) & 0xFF]);
+  Uint8List _u32Bytes(int value) => Uint8List.fromList([
+        value & 0xFF,
+        (value >> 8) & 0xFF,
+        (value >> 16) & 0xFF,
+        (value >> 24) & 0xFF,
+      ]);
+  Uint8List _u64Bytes(int value) {
+    final out = Uint8List(8);
+    for (int i = 0; i < 8; i++) {
+      out[i] = (value >> (8 * i)) & 0xFF;
+    }
+    return out;
+  }
+
+  Uint8List _string8(String value) {
+    final bytes = utf8.encode(value);
+    if (bytes.length > 255) {
+      throw ArgumentError("string too long for transport header");
+    }
+    return Uint8List.fromList([bytes.length, ...bytes]);
+  }
+  List<int> _readUint16List(Uint8List bytes) {
+    if (bytes.length.isOdd) return const [];
+    final values = <int>[];
+    for (int offset = 0; offset < bytes.length; offset += 2) {
+      values.add(bytes[offset] | (bytes[offset + 1] << 8));
+    }
+    return values;
+  }
+  Uint8List _u16ListBytes(List<int> values) {
+    final out = BytesBuilder(copy: false);
+    for (final value in values) {
+      out.add(_u16Bytes(value));
+    }
+    return out.takeBytes();
+  }
+
+  Uint8List _buildTransportPacket({
+    required int type,
+    Uint8List? header,
+    Uint8List? payload,
+  }) {
+    final headerBytes = header ?? Uint8List(0);
+    final payloadBytes = payload ?? Uint8List(0);
+    if (headerBytes.length > 255) {
+      throw ArgumentError("transport header too large");
+    }
+    if (payloadBytes.length > 0xFFFF) {
+      throw ArgumentError("transport payload too large");
+    }
+
+    final crcInput = BytesBuilder(copy: false)
+      ..add([
+        _transportVersion,
+        type,
+        headerBytes.length,
+        payloadBytes.length & 0xFF,
+        (payloadBytes.length >> 8) & 0xFF,
+      ])
+      ..add(headerBytes)
+      ..add(payloadBytes);
+    final crc = _crc32(crcInput.takeBytes());
+
+    return Uint8List.fromList([
+      _transportMagicLo,
+      _transportMagicHi,
+      _transportVersion,
+      type,
+      headerBytes.length,
+      payloadBytes.length & 0xFF,
+      (payloadBytes.length >> 8) & 0xFF,
+      crc & 0xFF,
+      (crc >> 8) & 0xFF,
+      (crc >> 16) & 0xFF,
+      (crc >> 24) & 0xFF,
+      ...headerBytes,
+      ...payloadBytes,
+    ]);
+  }
+
+  _TransportPacket? _decodeTransportPacket(Uint8List packetBytes) {
+    if (packetBytes.length < _transportPrefixBytes) return null;
+    if (packetBytes[0] != _transportMagicLo || packetBytes[1] != _transportMagicHi) {
+      return null;
+    }
+
+    final version = packetBytes[2];
+    final type = packetBytes[3];
+    final headerLen = packetBytes[4];
+    final payloadLen = packetBytes[5] | (packetBytes[6] << 8);
+    final expectedTotal = _transportPrefixBytes + headerLen + payloadLen;
+    if (version != _transportVersion || packetBytes.length != expectedTotal) {
+      return null;
+    }
+
+    final expectedCrc = packetBytes[7] |
+        (packetBytes[8] << 8) |
+        (packetBytes[9] << 16) |
+        (packetBytes[10] << 24);
+    final crcInput = BytesBuilder(copy: false)
+      ..add(packetBytes.sublist(2, 7))
+      ..add(packetBytes.sublist(_transportPrefixBytes, _transportPrefixBytes + headerLen))
+      ..add(packetBytes.sublist(_transportPrefixBytes + headerLen, expectedTotal));
+    final actualCrc = _crc32(crcInput.takeBytes());
+    if (actualCrc != expectedCrc) {
+      _log("transport crc mismatch type=$type expected=$expectedCrc actual=$actualCrc");
+      return null;
+    }
+
+    final headerStart = _transportPrefixBytes;
+    final payloadStart = headerStart + headerLen;
+    return _TransportPacket(
+      type: type,
+      header: Uint8List.sublistView(packetBytes, headerStart, payloadStart),
+      payload: Uint8List.sublistView(packetBytes, payloadStart, expectedTotal),
+    );
+  }
+
+  Future<void> _writeTransportPacket(Uint8List packet) async {
+    _writeQueue = _writeQueue.then((_) async {
+      if (targetChar == null) {
+        _log("writeTransportPacket skipped: targetChar null");
+        return;
+      }
+      final packetType = packet.length >= 4 ? packet[3] : -1;
+      final charUuid = targetChar!.uuid.toString();
+      final deviceId = widget.device.remoteId.str;
+      _log(
+          "tx packet start device=$deviceId char=$charUuid type=$packetType bytes=${packet.length}");
+      int offset = 0;
+      int batchIndex = 0;
+      while (offset < packet.length) {
+        final end = (offset + _bleBatchBytes > packet.length)
+            ? packet.length
+            : offset + _bleBatchBytes;
+        final chunk = Uint8List.sublistView(packet, offset, end);
+        _log(
+            "tx ble batch start index=$batchIndex device=$deviceId char=$charUuid bytes=${chunk.length}");
+        await targetChar!.write(chunk, withoutResponse: false);
+        _log(
+            "tx ble batch success index=$batchIndex device=$deviceId char=$charUuid bytes=${chunk.length}");
+        offset = end;
+        batchIndex++;
+      }
+      _log(
+          "tx packet success device=$deviceId char=$charUuid type=$packetType bytes=${packet.length}");
+    }).catchError((e) {
+      _log("writeTransportPacket error: $e");
+    });
+    await _writeQueue;
+  }
+  Future<void> _writeMediaTransportPacket(Uint8List packet) async {
+    await _awaitGatewayMediaReady();
+    await _writeTransportPacket(packet);
+  }
+  void _clearAckStateForId(String id) {
+    _earlyChunkAcks.removeWhere((k) => k.startsWith("$id:"));
+    _chunkAckWaiters.removeWhere((k, _) => k.startsWith("$id:"));
+  }
+  Future<void> _sendTextWithCrc({
+    required String id,
+    required int timestamp,
+    required String text,
+  }) async {
+    final textBytes = Uint8List.fromList(utf8.encode(text));
+    if (textBytes.length > _textChunkSizeBytes) {
+      await _sendChunkedText(
+        id: id,
+        timestamp: timestamp,
+        text: text,
+        textBytes: textBytes,
+      );
+      return;
+    }
+    final crc = _crc32OfString(text);
+    _textTxCache[id] = _TextTxCacheEntry(
+      timestamp: timestamp,
+      text: text,
+      crc: crc,
+    );
+    final header = BytesBuilder(copy: false)
+      ..add(_string8(id))
+      ..add(_u64Bytes(timestamp))
+      ..add(_u32Bytes(crc));
+    await _writeTransportPacket(
+      _buildTransportPacket(
+        type: _packetTextMsg,
+        header: header.takeBytes(),
+        payload: Uint8List.fromList(utf8.encode(text)),
+      ),
+    );
+  }
+  Future<void> _sendChunkedText({
+    required String id,
+    required int timestamp,
+    required String text,
+    required Uint8List textBytes,
+  }) async {
+    final crc = _crc32(textBytes);
+    _textTxCache[id] = _TextTxCacheEntry(
+      timestamp: timestamp,
+      text: text,
+      crc: crc,
+    );
+
+    final chunks = <Uint8List>[];
+    for (int i = 0; i < textBytes.length; i += _textChunkSizeBytes) {
+      final end = (i + _textChunkSizeBytes > textBytes.length)
+          ? textBytes.length
+          : i + _textChunkSizeBytes;
+      chunks.add(Uint8List.sublistView(textBytes, i, end));
+    }
+    final total = chunks.length;
+
+    final startHeader = BytesBuilder(copy: false)
+      ..add(_string8(id))
+      ..add(_u64Bytes(timestamp))
+      ..add(_u16Bytes(total));
+    await _writeTransportPacket(
+      _buildTransportPacket(
+        type: _packetTextStart,
+        header: startHeader.takeBytes(),
+      ),
+    );
+
+    for (int i = 0; i < total; i++) {
+      final chunk = chunks[i];
+      final chunkHeader = BytesBuilder(copy: false)
+        ..add(_string8(id))
+        ..add(_u16Bytes(i))
+        ..add(_u16Bytes(total))
+        ..add(_u32Bytes(_crc32(chunk)));
+      await _writeTransportPacket(
+        _buildTransportPacket(
+          type: _packetTextChunk,
+          header: chunkHeader.takeBytes(),
+          payload: chunk,
+        ),
+      );
+    }
+
+    final doneHeader = BytesBuilder(copy: false)
+      ..add(_string8(id))
+      ..add(_u64Bytes(timestamp))
+      ..add(_u16Bytes(total))
+      ..add(_u32Bytes(crc));
+    await _writeTransportPacket(
+      _buildTransportPacket(
+        type: _packetTextDone,
+        header: doneHeader.takeBytes(),
+      ),
+    );
+  }
   int _estimatePacketCount(int byteLength) {
-  final b64Length = ((byteLength + 2) ~/ 3) * 4;
-  return (b64Length / _loraPayloadBytes).ceil();
-}
+    if (byteLength <= 0) return 0;
+    return (byteLength / _imageChunkSizeBytes).ceil();
+  }
 List<String> _getAllChatImages() {
   final images = <String>[];
 
@@ -320,7 +1388,7 @@ List<String> _getAllChatImages() {
   return images;
 }
   void _clearPttBuffers(String reason) {
-    _incomingBuffer = "";
+    _incomingPacketBuffer.clear();
     _log("ptt buffers cleared reason=$reason");
   }
   Future<void> _resetMedia() async {
@@ -329,30 +1397,20 @@ List<String> _getAllChatImages() {
 
   try {
 
-    // stop realtime PTT stream
-    await _realtimePttSubscription?.cancel();
-    _realtimePttSubscription = null;
-
     // stop recorder if running
     if (await _audioRecorder.isRecording()) {
       await _audioRecorder.stop();
     }
 
-    // stop codec playback
-    await _codec2Channel.invokeMethod(
-        "stopRealtimePlayback");
+      } catch (_) {}
 
-  } catch (_) {}
+      _recordStopTimer?.cancel();
 
-  _recordStopTimer?.cancel();
+      _isRecordingAudio = false;
+      _incomingPacketBuffer.clear();
 
-  _isRecordingAudio = false;
-  _isRealtimeTalking = false;
-
-  _incomingBuffer = "";
-
-  _mediaMode = MediaMode.idle;
-}
+      _mediaMode = MediaMode.idle;
+    }
   img.Image _resizeImage(img.Image source) {
     final w = source.width;
     final h = source.height;
@@ -366,6 +1424,22 @@ List<String> _getAllChatImages() {
     } else {
       newH = _maxDimension;
       newW = (w * _maxDimension / h).round();
+    }
+    return img.copyResize(source, width: newW, height: newH);
+  }
+  img.Image _resizeImageToMax(img.Image source, int maxDimension) {
+    final w = source.width;
+    final h = source.height;
+    if (w <= maxDimension && h <= maxDimension) return source;
+
+    int newW;
+    int newH;
+    if (w > h) {
+      newW = maxDimension;
+      newH = (h * maxDimension / w).round();
+    } else {
+      newH = maxDimension;
+      newW = (w * maxDimension / h).round();
     }
     return img.copyResize(source, width: newW, height: newH);
   }
@@ -397,12 +1471,6 @@ List<String> _getAllChatImages() {
       return;
     }
 
-    if (line.startsWith("R|")) {
-      await _handleRealtimePipe(
-          line.substring(2));
-      return;
-    }
-
     if (line.startsWith("T|")) {
       await _handleTextPipe(
           line.substring(2));
@@ -415,127 +1483,515 @@ List<String> _getAllChatImages() {
     _log("dispatch error: $e");
   }
 }
+  Future<void> _dispatchTransportPacket(_TransportPacket packet) async {
+    final reader = _PacketReader(packet.header);
+
+    switch (packet.type) {
+      case _packetTextMsg:
+        final id = reader.readString8();
+        final timestamp = reader.readUint64();
+        final crc = reader.readUint32();
+        final text = utf8.decode(packet.payload, allowMalformed: true);
+        await _handleTextPipe("MSG|$id|$timestamp|$crc|$text");
+        return;
+      case _packetTextStart:
+        await _handleTextStartBinary(
+          id: reader.readString8(),
+          timestamp: reader.readUint64(),
+          total: reader.readUint16(),
+        );
+        return;
+      case _packetTextChunk:
+        await _handleTextChunkBinary(
+          id: reader.readString8(),
+          seq: reader.readUint16(),
+          total: reader.readUint16(),
+          expectedCrc: reader.readUint32(),
+          payload: packet.payload,
+        );
+        return;
+      case _packetTextDone:
+        await _handleTextDoneBinary(
+          id: reader.readString8(),
+          timestamp: reader.readUint64(),
+          total: reader.readUint16(),
+          expectedCrc: reader.readUint32(),
+        );
+        return;
+      case _packetTextAck:
+        await _handleTextPipe("ACK|${reader.readString8()}");
+        return;
+      case _packetTextCnak:
+        await _handleTextPipe("CNAK|${reader.readString8()}");
+        return;
+      case _packetImageStart:
+        await _handleImageStartBinary(
+          id: reader.readString8(),
+          total: reader.readUint16(),
+          extension: reader.readString8(),
+        );
+        return;
+      case _packetImageChunk:
+        await _handleImageChunkBinary(
+          id: reader.readString8(),
+          seq: reader.readUint16(),
+          total: reader.readUint16(),
+          expectedCrc: reader.readUint32(),
+          payload: packet.payload,
+        );
+        return;
+      case _packetImageDone:
+        await _handleImageDoneBinary(
+          id: reader.readString8(),
+          total: reader.readUint16(),
+          expectedCrc: reader.readUint32(),
+        );
+        return;
+      case _packetImageCack:
+        await _handleImageAckBinary(
+          id: reader.readString8(),
+          seq: reader.readUint16(),
+        );
+        return;
+      case _packetImageCnak:
+        await _handleImageCnakBinary(
+          id: reader.readString8(),
+          seq: reader.readUint16(),
+        );
+        return;
+      case _packetImageCnakBatch:
+        await _handleImageCnakBatchBinary(
+          id: reader.readString8(),
+          seqs: _readUint16List(packet.payload),
+        );
+        return;
+      case _packetImageDack:
+        await _handleImageDackBinary(reader.readString8());
+        return;
+      case _packetAudioChunk:
+        final id = reader.readString8();
+        final seq = reader.readUint16();
+        final total = reader.readUint16();
+        final crc = reader.readUint32();
+        await _handleAudioPipe(
+          "CHUNK|$id|$seq|$total|$crc|${base64Encode(packet.payload)}",
+        );
+        return;
+      case _packetAudioDone:
+        final id = reader.readString8();
+        final total = reader.readUint16();
+        final crc = reader.readUint32();
+        await _handleAudioPipe("DONE|$id|$total|$crc");
+        return;
+      case _packetAudioCack:
+        await _handleAudioPipe(
+          "CACK|${reader.readString8()}|${reader.readUint16()}",
+        );
+        return;
+      case _packetAudioCnak:
+        await _handleAudioPipe(
+          "CNAK|${reader.readString8()}|${reader.readUint16()}",
+        );
+        return;
+      case _packetAudioCnakBatch:
+        await _handleAudioCnakBatchBinary(
+          id: reader.readString8(),
+          seqs: _readUint16List(packet.payload),
+        );
+        return;
+      case _packetAudioDack:
+        await _handleAudioPipe("DACK|${reader.readString8()}");
+        return;
+      case _packetGatewayPeerItem:
+        await _handleGatewayPeerItem(
+          id: reader.readUint8(),
+          flags: reader.readUint8(),
+          name: reader.readString8(),
+        );
+        return;
+      case _packetGatewayPeerDone:
+        await _handleGatewayPeerDone(reader.readUint8());
+        return;
+      case _packetGatewaySelectPeerResp:
+        await _handleGatewaySelectPeerResp(
+          id: reader.readUint8(),
+          flags: reader.readUint8(),
+          name: reader.readString8(),
+        );
+        return;
+      case _packetGatewayStatus:
+        await _handleGatewayStatus(
+          flags: reader.readUint8(),
+          selectedPeerId: reader.readUint8(),
+          name: reader.readString8(),
+        );
+        return;
+      case _packetGatewayMediaReady:
+        _markGatewayMediaReady();
+        return;
+      case _packetGatewayInboundPeer:
+        await _handleInboundPeerPacket(
+          sourcePeerId: reader.readUint8(),
+          payload: packet.payload,
+        );
+        return;
+      default:
+        _log("unknown transport packet type=${packet.type}");
+    }
+  }
   Future<void> _handleTextPipe(String line) async {
+    final parts = line.split("|");
+    if (parts.isEmpty) return;
 
-  final parts = line.split("|");
-  if (parts.isEmpty) return;
+    final type = parts[0];
 
-  final type = parts[0];
+    if (type == "MSG") {
+      if (parts.length < 4) return;
 
-  /// =========================
-  /// TEXT MESSAGE RECEIVED
-  /// =========================
-  if (type == "MSG") {
+      final id = parts[1];
+      final ts = int.tryParse(parts[2]);
+      if (id.isEmpty || ts == null) return;
 
-    if (parts.length < 4) return;
+      int? expectedCrc;
+      late final String text;
+      if (parts.length >= 5) {
+        final crcCandidate = int.tryParse(parts[3]);
+        if (crcCandidate != null) {
+          expectedCrc = crcCandidate;
+          text = parts.sublist(4).join("|");
+        } else {
+          text = parts.sublist(3).join("|");
+        }
+      } else {
+        text = parts.sublist(3).join("|");
+      }
 
-    final id = parts[1];
-    final ts = int.parse(parts[2]);
-    final text = parts.sublist(3).join("|");
+      if (expectedCrc != null) {
+        final actualCrc = _crc32OfString(text);
+        if (actualCrc != expectedCrc) {
+          _log("text crc mismatch id=$id expected=$expectedCrc actual=$actualCrc");
+          await _writeRawLine("T|CNAK|$id");
+          return;
+        }
+      }
 
-    final exists =
-        await DatabaseService.messageExists(id);
+      final exists = await DatabaseService.messageExists(id);
 
-    if (!exists) {
-      await DatabaseService.insertMessage({
-        "id": id,
-        "text": text,
-        "timestamp": ts,
-        "status": "delivered",
-        "fromUser": "REMOTE"
-      });
-    }
+      if (!exists) {
+        await DatabaseService.insertMessage({
+          "id": id,
+          "text": text,
+          "timestamp": ts,
+          "status": "delivered",
+          "fromUser": "REMOTE",
+          "conversationId": _incomingConversationId,
+        });
+        await _notifyIncoming("Text message received");
+      }
 
-    /// ✅ delivery ACK
-    await _writeRawLine("T|ACK|$id");
-
-    _loadMessagesFromDB();
-  }
-
-  /// =========================
-  /// DELIVERY ACK RECEIVED
-  /// =========================
-  else if (type == "ACK") {
-
-    final id = parts[1];
-
-    await DatabaseService.updateStatus(
-        id,
-        "delivered");
-
-    _loadMessagesFromDB();
-  }
-
-  /// =========================
-  /// CHUNK ACK (SAFE IGNORE)
-  /// =========================
-  else if (type == "CACK") {
-
-    _log("text pipe ignoring CACK");
-  }
-
-  /// =========================
-  /// DONE ACK (SAFE CLEANUP)
-  /// =========================
-  else if (type == "DACK") {
-
-    final id = parts[1];
-
-    _doneAckWaiters.remove(id);
-
-    _log("text dack cleanup id=$id");
-  }
-
-  /// =========================
-  /// CHUNK NACK (IGNORE)
-  /// =========================
-  else if (type == "CNAK") {
-
-    _log("text pipe ignoring CNAK");
-  }
-}
-Future<void> _handleRealtimePipe(
-    String line) async {
-
-  final parts = line.split("|");
-  final type = parts[0];
-
-  if (type == "RT_START") {
-    await _codec2Channel
-        .invokeMethod("startRealtimePlayback");
-  }
-
-  else if (type == "RT_AUDIO" &&
-           parts.length >= 2) {
-
-    final codec2 =
-        base64Decode(parts[1]);
-
-    final pcm =
-        await _codec2Decode(
-            Uint8List.fromList(codec2));
-
-    if (pcm.isNotEmpty) {
-      await _codec2Channel.invokeMethod(
-        "playPcm",
-        {"pcm": pcm},
+      _log("text recv ack send id=$id convo=$_incomingConversationId");
+      await _writeRawLine("T|ACK|$id");
+      _loadMessagesFromDB();
+    } else if (type == "ACK") {
+      if (parts.length < 2) return;
+      final id = parts[1];
+      _textTxCache.remove(id);
+      await DatabaseService.updateStatus(id, "delivered");
+      _log("text ack matched id=$id");
+      _loadMessagesFromDB();
+    } else if (type == "CACK") {
+      _log("text pipe ignoring CACK");
+    } else if (type == "DACK") {
+      if (parts.length < 2) return;
+      final id = parts[1];
+      _doneAckWaiters.remove(id);
+      _log("text dack cleanup id=$id");
+    } else if (type == "CNAK") {
+      if (parts.length < 2) return;
+      final id = parts[1];
+      final entry = _textTxCache[id];
+      if (entry == null) {
+        _log("text cnak no-cache id=$id");
+        return;
+      }
+      await _sendTextWithCrc(
+        id: id,
+        timestamp: entry.timestamp,
+        text: entry.text,
       );
+      _log("text cnak resend id=$id");
+    }
+  }
+  void _clearTextAssembly(String id) {
+    _textBuffer.remove(id);
+    _textTotal.remove(id);
+    _textTimestamp.remove(id);
+  }
+
+  Future<void> _handleTextStartBinary({
+    required String id,
+    required int timestamp,
+    required int total,
+  }) async {
+    if (id.isEmpty || total <= 0) return;
+    _textBuffer[id] = List<Uint8List>.generate(total, (_) => Uint8List(0));
+    _textTotal[id] = total;
+    _textTimestamp[id] = timestamp;
+    _log("text start received id=$id total=$total");
+  }
+
+  Future<void> _handleTextChunkBinary({
+    required String id,
+    required int seq,
+    required int total,
+    required int expectedCrc,
+    required Uint8List payload,
+  }) async {
+    if (id.isEmpty || total <= 0 || seq < 0 || seq >= total) return;
+
+    final actualCrc = _crc32(payload);
+    if (actualCrc != expectedCrc) {
+      _log("text chunk crc mismatch id=$id seq=$seq expected=$expectedCrc actual=$actualCrc");
+      await _writeRawLine("T|CNAK|$id");
+      _clearTextAssembly(id);
+      return;
+    }
+
+    final buffer =
+        _textBuffer.putIfAbsent(id, () => List<Uint8List>.generate(total, (_) => Uint8List(0)));
+    if (buffer.length != total) {
+      _textBuffer[id] = List<Uint8List>.generate(total, (_) => Uint8List(0));
+    }
+    _textTotal[id] = total;
+
+    final target = _textBuffer[id]!;
+    if (target[seq].isEmpty) {
+      target[seq] = Uint8List.fromList(payload);
     }
   }
 
-  else if (type == "RT_STOP") {
-    await _codec2Channel
-        .invokeMethod("stopRealtimePlayback");
-  }
-  else if (
-      type == "ACK" ||
-      type == "CACK" ||
-      type == "DACK" ||
-      type == "CNAK") {
+  Future<void> _handleTextDoneBinary({
+    required String id,
+    required int timestamp,
+    required int total,
+    required int expectedCrc,
+  }) async {
+    if (id.isEmpty || total <= 0) return;
 
-    _log("RT control ignored");
+    final exists = await DatabaseService.messageExists(id);
+    if (exists) {
+      _log("text done duplicate ack send id=$id convo=$_incomingConversationId");
+      await _writeRawLine("T|ACK|$id");
+      _clearTextAssembly(id);
+      return;
+    }
+
+    final buffer = _textBuffer[id];
+    if (buffer == null || buffer.length != total || buffer.any((chunk) => chunk.isEmpty)) {
+      _log("text done missing chunks id=$id total=$total have=${buffer?.length ?? 0}");
+      await _writeRawLine("T|CNAK|$id");
+      _clearTextAssembly(id);
+      return;
+    }
+
+    final bytes = BytesBuilder(copy: false);
+    for (final chunk in buffer) {
+      bytes.add(chunk);
+    }
+    final fullBytes = bytes.takeBytes();
+    final actualCrc = _crc32(fullBytes);
+    if (actualCrc != expectedCrc) {
+      _log("text done crc mismatch id=$id expected=$expectedCrc actual=$actualCrc");
+      await _writeRawLine("T|CNAK|$id");
+      _clearTextAssembly(id);
+      return;
+    }
+
+    final text = utf8.decode(fullBytes, allowMalformed: true);
+    await DatabaseService.insertMessage({
+      "id": id,
+      "text": text,
+      "timestamp": _textTimestamp[id] ?? timestamp,
+      "status": "delivered",
+      "fromUser": "REMOTE",
+      "conversationId": _incomingConversationId,
+    });
+    await _notifyIncoming("Text message received");
+    _log("text done ack send id=$id convo=$_incomingConversationId");
+    await _writeRawLine("T|ACK|$id");
+    _clearTextAssembly(id);
+    _loadMessagesFromDB();
   }
-}
+  Future<void> _handleGatewayPeerItem({
+    required int id,
+    required int flags,
+    required String name,
+  }) async {
+    final peer = _GatewayPeer(
+      id: id,
+      name: name.isEmpty ? "Peer $id" : name,
+      attached: (flags & 0x01) != 0,
+      keyKnown: (flags & 0x02) != 0,
+      selected: (flags & 0x04) != 0,
+    );
+    _gatewayPeers.removeWhere((p) => p.id == id);
+    _gatewayPeers.add(peer);
+    _gatewayPeers.sort((a, b) => a.id.compareTo(b.id));
+    if (peer.selected) {
+      _selectedPeerId = peer.id;
+      _selectedPeerName = peer.name;
+    }
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _handleGatewayPeerDone(int count) async {
+    _log("gateway peer list done count=$count");
+    final completer = _discoverPeersCompleter;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(List<_GatewayPeer>.from(_gatewayPeers));
+    }
+  }
+
+  Future<void> _handleGatewaySelectPeerResp({
+    required int id,
+    required int flags,
+    required String name,
+  }) async {
+    final peer = _GatewayPeer(
+      id: id,
+      name: name.isEmpty ? "Peer $id" : name,
+      attached: (flags & 0x01) != 0,
+      keyKnown: (flags & 0x02) != 0,
+      selected: (flags & 0x04) != 0,
+    );
+    if (peer.selected) {
+      _selectedPeerId = peer.id;
+      _selectedPeerName = peer.name;
+    }
+    _gatewayPeers.removeWhere((p) => p.id == id);
+    _gatewayPeers.add(peer);
+    if (mounted) {
+      setState(() {});
+    }
+    final completer = _selectPeerCompleter;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete(peer.selected ? peer : null);
+    }
+  }
+
+  Future<void> _handleGatewayStatus({
+    required int flags,
+    required int selectedPeerId,
+    required String name,
+  }) async {
+    final hasSelection = (flags & 0x01) != 0;
+    _selectedPeerId = hasSelection && selectedPeerId > 0 ? selectedPeerId : null;
+    _selectedPeerName = hasSelection
+        ? (name.isEmpty ? "Peer $selectedPeerId" : name)
+        : null;
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  Future<void> _sendGatewayDiscoverRequest() async {
+    _gatewayPeers.clear();
+    _discoverPeersCompleter = Completer<List<_GatewayPeer>>();
+    await _writeTransportPacket(
+      _buildTransportPacket(type: _packetGatewayDiscoverReq),
+    );
+  }
+
+  Future<List<_GatewayPeer>> _discoverGatewayPeers() async {
+    await _sendGatewayDiscoverRequest();
+    final completer = _discoverPeersCompleter!;
+    try {
+      return await completer.future.timeout(const Duration(seconds: 8));
+    } on TimeoutException {
+      _log("gateway peer discovery timeout");
+      if (!completer.isCompleted) {
+        completer.complete(List<_GatewayPeer>.from(_gatewayPeers));
+      }
+      return List<_GatewayPeer>.from(_gatewayPeers);
+    }
+  }
+
+  Future<_GatewayPeer?> _selectGatewayPeer(int id) async {
+    _selectPeerCompleter = Completer<_GatewayPeer?>();
+    await _writeTransportPacket(
+      _buildTransportPacket(
+        type: _packetGatewaySelectPeerReq,
+        header: Uint8List.fromList([id & 0xFF]),
+      ),
+    );
+    try {
+      return await _selectPeerCompleter!.future.timeout(const Duration(seconds: 8));
+    } on TimeoutException {
+      _log("gateway peer select timeout id=$id");
+      return null;
+    }
+  }
+
+  Future<bool> _ensurePeerSelected() async {
+    if (_selectedPeerId != null) {
+      return true;
+    }
+    if (!mounted) return false;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text("Select a LoRa peer first")),
+    );
+    return false;
+  }
+
+  Future<void> _openPeerPicker() async {
+    final peers = await _discoverGatewayPeers();
+    if (!mounted) return;
+    if (peers.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("No attached LoRa peers found")),
+      );
+      return;
+    }
+
+    final selected = await showModalBottomSheet<_GatewayPeer>(
+      context: context,
+      builder: (context) => SafeArea(
+        child: ListView(
+          shrinkWrap: true,
+          children: peers
+              .map(
+                (peer) => ListTile(
+                  leading: Icon(
+                    peer.selected ? Icons.chat_bubble : Icons.router,
+                  ),
+                  title: Text(peer.name),
+                  subtitle: Text(
+                    "ID ${peer.id} • ${peer.attached ? "attached" : "offline"} • ${peer.keyKnown ? "key cached" : "key fetch needed"}",
+                  ),
+                  onTap: () => Navigator.pop(context, peer),
+                ),
+              )
+              .toList(),
+        ),
+      ),
+    );
+
+    if (selected == null) return;
+    final peer = await _selectGatewayPeer(selected.id);
+    if (!mounted) return;
+    if (peer == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text("Peer selection failed")),
+      );
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text("Chat peer set to ${peer.name}")),
+    );
+    _loadMessagesFromDB();
+  }
 Future<void> _handleAudioPipe(String line) async {
 
   final parts = line.split("|");
@@ -543,159 +1999,212 @@ Future<void> _handleAudioPipe(String line) async {
 
   final type = parts[0];
 
-  /// =========================
-  /// AUDIO CHUNK RECEIVED
-  /// =========================
   if (type == "CHUNK") {
+    if (parts.length < 5) return;
 
     final id = parts[1];
-    final seq = int.parse(parts[2]);
-    final total = int.parse(parts[3]);
-    final payload = parts[4];
+    final seq = int.tryParse(parts[2]);
+    final total = int.tryParse(parts[3]);
+    if (id.isEmpty || seq == null || total == null || seq < 0 || total <= 0 || seq >= total) {
+      return;
+    }
 
-    final decoded = base64Decode(payload);
+    // On noisy links, corrupted/truncated lines appear often.
+    // Do not CNAK immediately here; DONE stage requests only truly missing chunks.
+    if (parts.length < 6) {
+      _log("audio chunk malformed drop id=$id seq=$seq parts=${parts.length}");
+      return;
+    }
 
-    audioBuffer.putIfAbsent(
-        id,
-        () => List.generate(total, (_) => []));
+    int? expectedCrc;
+    late final String payload;
+    final crcCandidate = int.tryParse(parts[4]);
+    if (crcCandidate != null) {
+      expectedCrc = crcCandidate;
+      payload = parts.sublist(5).join("|");
+    } else {
+      _log("audio chunk invalid crc header drop id=$id seq=$seq");
+      return;
+    }
+
+    List<int> decoded;
+    try {
+      decoded = base64Decode(payload);
+    } catch (_) {
+      _log("audio chunk base64 decode failed drop id=$id seq=$seq");
+      return;
+    }
+
+    if (expectedCrc != null) {
+      final actualCrc = _crc32(decoded);
+      if (actualCrc != expectedCrc) {
+        _log("audio chunk crc mismatch id=$id seq=$seq expected=$expectedCrc actual=$actualCrc");
+        return;
+      }
+    }
+
+    final alreadySaved = await DatabaseService.messageExists(id);
+    if (alreadySaved) {
+      _log("audio duplicate chunk already saved id=$id seq=$seq");
+      await _writeRawLine("A|DACK|$id");
+      _audioPendingDoneCrc.remove(id);
+      return;
+    }
+
+    _audioLastSeenMs[id] = DateTime.now().millisecondsSinceEpoch;
+    audioBuffer.putIfAbsent(id, () => List.generate(total, (_) => []));
+    if (audioBuffer[id]!.length != total) {
+      audioBuffer[id] = List.generate(total, (_) => []);
+    }
+    audioTotal[id] = total;
 
     if (audioBuffer[id]![seq].isEmpty) {
       audioBuffer[id]![seq] = decoded;
     }
 
-    /// ✅ send chunk ACK
-    await _writeRawLine("A|CACK|$id|$seq");
+    await _tryFinalizePendingAudio(id);
   }
 
-  /// =========================
-  /// AUDIO COMPLETE
-  /// =========================
   else if (type == "DONE") {
-    
+    if (parts.length < 2) return;
+
     final id = parts[1];
+    final alreadySaved = await DatabaseService.messageExists(id);
+    if (alreadySaved) {
+      _log("audio duplicate done already saved id=$id");
+      await _writeRawLine("A|DACK|$id");
+      _audioPendingDoneCrc.remove(id);
+      return;
+    }
     if (!audioBuffer.containsKey(id)) return;
+
+    final total = parts.length >= 3 ? int.tryParse(parts[2]) : null;
+    final expectedCrc = parts.length >= 4 ? int.tryParse(parts[3]) : null;
+    if (total != null && total > 0) {
+      audioTotal[id] = total;
+    }
+    if (expectedCrc != null) {
+      _audioPendingDoneCrc[id] = expectedCrc;
+    }
+
+    if (total != null && total > 0 && audioBuffer[id]!.length != total) {
+      final missing = <int>[];
+      for (int i = 0; i < total; i++) {
+        if (i >= audioBuffer[id]!.length || audioBuffer[id]![i].isEmpty) {
+          missing.add(i);
+        }
+      }
+      _log("audio done total mismatch id=$id total=$total have=${audioBuffer[id]!.length}");
+      return;
+    }
+
     if (audioBuffer[id]!.any((c) => c.isEmpty)) {
-  _log("audio done but chunks missing");
-  return;
-}
-  
+      final missing = <int>[];
+      for (int i = 0; i < audioBuffer[id]!.length; i++) {
+        if (audioBuffer[id]![i].isEmpty) {
+          missing.add(i);
+        }
+      }
+      _log("audio done but chunks missing id=$id");
+      return;
+    }
 
     final full = <int>[];
     for (final p in audioBuffer[id]!) {
       full.addAll(p);
     }
 
-    final pcm =
-        await _codec2Decode(Uint8List.fromList(full));
-
-    final wav = _buildWavFromPcm(pcm);
-
-    final dir =
-        await getApplicationDocumentsDirectory();
-
-    final file =
-        File("${dir.path}/$id.wav");
-
-    await file.writeAsBytes(wav);
-
-    /// ✅ done ACK
-    await _writeRawLine("A|DACK|$id");
-
-    audioBuffer.remove(id);
-    _loadMessagesFromDB();
-  }
-
-  /// =========================
-  /// CHUNK ACK RECEIVED
-  /// =========================
-  else if (type == "CACK") {
-
-    final id = parts[1];
-    final seq = int.parse(parts[2]);
-
-    final key = "$id:$seq";
-
-    final waiter = _chunkAckWaiters[key];
-
-    if (waiter != null &&
-        !waiter.isCompleted) {
-
-      waiter.complete();
-      _log("cack matched id=$id seq=$seq");
-
-    } else {
-
-      /// ⭐ EARLY ACK STORAGE
-      _earlyChunkAcks.add(key);
-      _log("early cack stored id=$id seq=$seq");
+    if (expectedCrc != null) {
+      final actualCrc = _crc32(full);
+      if (actualCrc != expectedCrc) {
+        _log("audio done crc mismatch id=$id expected=$expectedCrc actual=$actualCrc");
+        return;
+      }
     }
+
+    await _tryFinalizePendingAudio(id);
   }
 
-  /// =========================
-  /// DONE ACK RECEIVED
-  /// =========================
-  else if (type == "DACK") {
+  else if (type == "CACK") {
+    _log("audio app cack ignored");
+  }
 
+  else if (type == "DACK") {
+    if (parts.length < 2) return;
     final id = parts[1];
 
     final waiter = _doneAckWaiters[id];
-
-    if (waiter != null &&
-        !waiter.isCompleted) {
-
+    if (waiter != null && !waiter.isCompleted) {
       waiter.complete();
       _log("dack matched id=$id");
     }
 
-    /// cleanup sender cache
-    _mediaCache.remove(id);
-    _mediaChunkSize.remove(id);
-    _mediaTotalChunks.remove(id);
-    _mediaChunkType.remove(id);
   }
 
-  /// =========================
-  /// MISSING CHUNK REQUEST
-  /// =========================
   else if (type == "CNAK") {
-
-    final id = parts[1];
-    final seq = int.parse(parts[2]);
-
-    final bytes = _mediaCache[id];
-    final chunkSize = _mediaChunkSize[id];
-    final total = _mediaTotalChunks[id];
-
-    if (bytes == null ||
-        chunkSize == null ||
-        total == null) return;
-
-    final start = seq * chunkSize;
-    int end = start + chunkSize;
-    if (end > bytes.length) end = bytes.length;
-
-    final chunk = bytes.sublist(start, end);
-
-    await _writeRawLine(
-      "A|CHUNK|$id|$seq|$total|${base64Encode(chunk)}"
-    );
-
-    _log("cnak resend id=$id seq=$seq");
+    _log("audio app cnak ignored");
   }
 
-  /// =========================
-  /// SIMPLE DELIVERY ACK
-  /// =========================
   else if (type == "ACK") {
-
+    if (parts.length < 2) return;
     final id = parts[1];
-
-    await DatabaseService.updateStatus(
-        id, "delivered");
-
+    await DatabaseService.updateStatus(id, "delivered");
     _loadMessagesFromDB();
   }
 }
+  Future<void> _handleAudioCnakBatchBinary({
+    required String id,
+    required List<int> seqs,
+  }) async {
+    _log("audio app cnak batch ignored id=$id count=${seqs.length}");
+  }
+  Future<void> _tryFinalizePendingAudio(String id) async {
+    final expectedCrc = _audioPendingDoneCrc[id];
+    final total = audioTotal[id];
+    final chunks = audioBuffer[id];
+    if (expectedCrc == null || total == null || chunks == null) return;
+    if (chunks.length != total || chunks.any((chunk) => chunk.isEmpty)) return;
+
+    final full = <int>[];
+    for (final chunk in chunks) {
+      full.addAll(chunk);
+    }
+
+    final actualCrc = _crc32(full);
+    if (actualCrc != expectedCrc) {
+      _log("audio finalize crc mismatch id=$id expected=$expectedCrc actual=$actualCrc");
+      return;
+    }
+
+    final pcm = await _codec2Decode(Uint8List.fromList(full));
+    final polishedPcm = _polishRecordedRxPcm(pcm);
+    final wav = _buildWavFromPcm(polishedPcm);
+
+    final dir = await getApplicationDocumentsDirectory();
+    final file = File("${dir.path}/$id.wav");
+    await file.writeAsBytes(wav);
+    _log("audio finalize dack send id=$id convo=$_incomingConversationId");
+    await _writeRawLine("A|DACK|$id");
+
+    final exists = await DatabaseService.messageExists(id);
+    if (!exists) {
+      await DatabaseService.insertMessage({
+        "id": id,
+        "text": file.path,
+        "timestamp": DateTime.now().millisecondsSinceEpoch,
+        "status": "delivered",
+        "fromUser": "REMOTE",
+        "isImage": 2,
+        "conversationId": _incomingConversationId,
+      });
+      await _notifyIncoming("Audio message received");
+    }
+
+    _audioPendingDoneCrc.remove(id);
+    audioBuffer.remove(id);
+    audioTotal.remove(id);
+    _loadMessagesFromDB();
+  }
   Future<img.Image?> _decodeAnyToImage(Uint8List bytes) async {
     final decoded = img.decodeImage(bytes);
     if (decoded != null) return decoded;
@@ -757,6 +2266,29 @@ Future<void> _handleAudioPipe(String line) async {
     }
     return bestBytes;
   }
+  Future<Uint8List> _compressToTargetAvifWithLimit(
+    img.Image source, {
+    required int targetSizeKb,
+  }) async {
+    int low = _minQuality;
+    int high = _maxQuality;
+
+    final inputBytes = Uint8List.fromList(img.encodePng(source));
+    Uint8List bestBytes = await _encodeAvifWithQuality(inputBytes, _minQuality);
+    while (low <= high) {
+      final mid = (low + high) ~/ 2;
+      final bytes = await _encodeAvifWithQuality(inputBytes, mid);
+      final sizeKb = bytes.length / 1024.0;
+
+      if (sizeKb <= targetSizeKb) {
+        bestBytes = bytes;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return bestBytes;
+  }
 
   Future<Uint8List> _whatsappStyleOptimizeBytes(Uint8List bytes) async {
     final decoded = await _decodeAnyToImage(bytes);
@@ -770,6 +2302,72 @@ Future<void> _handleAudioPipe(String line) async {
   Future<Uint8List> _whatsappStyleOptimize(File file) async {
     return _whatsappStyleOptimizeBytes(await file.readAsBytes());
   }
+  Future<Uint8List> _whatsappStyleOptimizeBytesAdaptive(
+    Uint8List bytes, {
+    required int maxDimension,
+    required int targetSizeKb,
+  }) async {
+    final decoded = await _decodeAnyToImage(bytes);
+    if (decoded == null) return Uint8List(0);
+
+    final resized = _resizeImageToMax(decoded, maxDimension);
+    final denoised = _denoiseImage(resized);
+    return _compressToTargetAvifWithLimit(
+      denoised,
+      targetSizeKb: targetSizeKb,
+    );
+  }
+
+  Future<_CompressedImageResult> _compressSenderImage({
+    required File file,
+    required int maxDimension,
+    required int targetSizeKb,
+  }) async {
+    try {
+      final whatsappBytes = await _whatsappStyleOptimizeBytesAdaptive(
+        await file.readAsBytes(),
+        maxDimension: maxDimension,
+        targetSizeKb: targetSizeKb,
+      );
+      if (whatsappBytes.isNotEmpty) {
+        _log("sender whatsapp-style compression success bytes=${whatsappBytes.length}");
+        return _CompressedImageResult(bytes: whatsappBytes, extension: "avif");
+      }
+    } catch (e) {
+      _log("sender whatsapp-style compression failed: $e");
+    }
+
+    _log("sender compression fallback to cv2");
+    try {
+      final nativeCompressed = await _codec2Channel.invokeMethod<Map<dynamic, dynamic>>(
+        "compressImageCv2",
+        {
+          "path": file.path,
+          "maxDimension": maxDimension,
+          "targetSizeKb": targetSizeKb,
+          "minQuality": _minQuality,
+          "maxQuality": _maxQuality,
+          "format": _nativeImageFormat,
+        },
+      );
+
+      final bytes = nativeCompressed?["bytes"];
+      final format = nativeCompressed?["format"]?.toString().toLowerCase();
+      if (bytes is Uint8List && bytes.isNotEmpty) {
+        _log("sender cv2 compression success bytes=${bytes.length}");
+        return _CompressedImageResult(
+          bytes: bytes,
+          extension: format == "jpg" || format == "jpeg"
+              ? "jpg"
+              : "webp",
+        );
+      }
+    } catch (e) {
+      _log("sender cv2 fallback compression failed: $e");
+    }
+
+    return _CompressedImageResult(bytes: Uint8List(0), extension: "avif");
+  }
 
   BluetoothCharacteristic? targetChar;
   static const MethodChannel _codec2Channel =
@@ -779,42 +2377,61 @@ Future<void> _handleAudioPipe(String line) async {
   final List<Widget> chatMessages = [];
   final ScrollController _scrollController = ScrollController();
   Map<String, List<List<int>>> audioBuffer = {};
+  final Map<String, List<Uint8List>> _textBuffer = {};
+  final Map<String, int> _textTotal = {};
+  final Map<String, int> _textTimestamp = {};
   Map<String, int> audioTotal = {};
-  final Map<String, List<String>> _imageBuffer = {};
+  final Map<String, List<Uint8List>> _imageBuffer = {};
   final Map<String, int> _imageTotal = {};
+  final Map<String, String> _imageExtension = {};
   String? _activeIncomingImageId;
-  final Map<String, List<String>> _txImageChunks = {};
+  final Map<String, List<Uint8List>> _txImageChunks = {};
   final Map<String, int> _audioLastSeenMs = {};
   final Map<String, int> _imageLastSeenMs = {};
-  final Map<String, Map<int, int>> _cnakRetryCount = {};
-  final Map<String, Map<int, int>> _cnakLastMs = {};
-  final Map<String, Completer<void>> _chunkAckWaiters = {};
+  final Map<String, int> _imagePendingDoneCrc = {};
+  final Map<String, int> _audioPendingDoneCrc = {};
   final Map<String, Completer<void>> _doneAckWaiters = {};
+  final Map<String, Completer<void>> _chunkAckWaiters = {};
+  final Map<String, int> _sentImageDoneCrc = {};
+  final Map<String, int> _sentImageDoneTotal = {};
+  final Map<String, int> _sentAudioDoneCrc = {};
+  final Map<String, int> _sentAudioDoneTotal = {};
   final Map<String, List<int>> _mediaCache = {};
   final Map<String, int> _mediaChunkSize = {};
   final Map<String, int> _mediaTotalChunks = {};
   final Map<String, String> _mediaChunkType = {};
+  final Map<String, Map<int, int>> _cnakRetryCount = {};
+  final Map<String, Map<int, int>> _cnakLastMs = {};
+  final Map<String, Map<int, int>> _audioCnakRetryCount = {};
+  final Map<String, Map<int, int>> _audioCnakLastMs = {};
+  final Map<String, _TextTxCacheEntry> _textTxCache = {};
+  final List<_GatewayPeer> _gatewayPeers = [];
+  int? _selectedPeerId;
+  String? _selectedPeerName;
+  int? _activeInboundPeerId;
+  Completer<List<_GatewayPeer>>? _discoverPeersCompleter;
+  Completer<_GatewayPeer?>? _selectPeerCompleter;
  
   final AudioRecorder _audioRecorder = AudioRecorder();
-  final AudioPlayer _audioPlayer = AudioPlayer();
   String? _recordingPath;
   bool _isRecordingAudio = false;
-  bool _isRealtimeTalking = false;
-  String _incomingBuffer = "";
+  final List<int> _incomingPacketBuffer = [];
   bool _isSendingMedia = false;
   bool isReady = false;
   Timer? _retryTimer;
   Timer? _imageCleanupTimer;
   Timer? _recordStopTimer;
-  StreamSubscription<Uint8List>? _realtimePttSubscription;
   Future<void> _writeQueue = Future.value();
 
   StreamSubscription? _notifySubscription;
   StreamSubscription? _connectionSubscription;
+  bool _ownsConnection = false;
 
   @override
   void initState() {
     super.initState();
+    _selectedPeerId = widget.initialPeerId;
+    _selectedPeerName = widget.initialPeerName;
     _log("initState device=${widget.device.remoteId.str}");
     _initConnection();
     _loadMessagesFromDB();
@@ -830,12 +2447,11 @@ Future<void> _handleAudioPipe(String line) async {
     _retryTimer?.cancel();
     _imageCleanupTimer?.cancel();
     _recordStopTimer?.cancel();
-    _realtimePttSubscription?.cancel();
     _audioRecorder.dispose();
-    _audioPlayer.dispose();
-    _codec2Channel.invokeMethod("stopRealtimePlayback");
     _scrollController.dispose();
-    widget.device.disconnect();
+    if (_ownsConnection) {
+      widget.device.disconnect();
+    }
     super.dispose();
   }
   Future<void> pickImage() async {
@@ -870,6 +2486,7 @@ Future<void> _handleAudioPipe(String line) async {
   }
 
   Future<void> sendImage(File file) async {
+ if (!await _ensurePeerSelected()) return;
 
  if (!_canStart(MediaMode.image)) {
   _log("sendImage blocked by mode=$_mediaMode");
@@ -878,6 +2495,7 @@ Future<void> _handleAudioPipe(String line) async {
 
 await _resetMedia();
 _mediaMode = MediaMode.image;
+_markImageActivity("send_image_start");
 
   try {
 
@@ -929,61 +2547,39 @@ _mediaMode = MediaMode.image;
 
     /// ✅ ALWAYS executed
     _mediaMode = MediaMode.idle;
+    _markImageActivity("send_image_end");
   }
 }
 
   Future<_CompressedImageResult> _compressSenderImageWithCv2(File file) async {
-    try {
-      final nativeCompressed = await _codec2Channel.invokeMethod<Map<dynamic, dynamic>>(
-        "compressImageCv2",
-        {
-          "path": file.path,
-          "maxDimension": _maxDimension,
-          "targetSizeKb": _targetSizeKb,
-          "minQuality": _minQuality,
-          "maxQuality": _maxQuality,
-          "format": _nativeImageFormat,
-        },
-      );
-
-      final bytes = nativeCompressed?["bytes"];
-      final format = nativeCompressed?["format"]?.toString().toLowerCase();
-      if (bytes is Uint8List && bytes.isNotEmpty) {
-        _log("sender cv2 compression success bytes=${bytes.length}");
-        return _CompressedImageResult(
-          bytes: bytes,
-          extension: format == "jpg" || format == "jpeg"
-              ? "jpg"
-              : "webp",
-        );
-      }
-    } catch (e) {
-      _log("sender cv2 compression failed: $e");
-    }
-
-    // Fallback to Dart pipeline if OpenCV/native compression is unavailable.
-    _log("sender compression fallback to Dart AVIF pipeline");
-    final fallback = await _whatsappStyleOptimize(file);
-    return _CompressedImageResult(bytes: fallback, extension: "avif");
+    return _compressSenderImage(
+      file: file,
+      maxDimension: _maxDimension,
+      targetSizeKb: _targetSizeKb,
+    );
   }
   Future<_CompressedImageResult>
     _compressUntilPacketLimit(File file) async {
 
   int dimension = _maxDimension;
   int targetKb = _targetSizeKb;
+  final targetBytes = _targetSizeKb * 1024;
 
   _CompressedImageResult result =
       await _compressSenderImageWithCv2(file);
 
   int packets =
       _estimatePacketCount(result.bytes.length);
+  bool withinSize =
+      result.bytes.isNotEmpty &&
+      result.bytes.length <= targetBytes;
 
   _log(
-      "INITIAL packets=$packets bytes=${result.bytes.length}");
+      "INITIAL packets=$packets bytes=${result.bytes.length} withinSize=$withinSize");
 
   int iteration = 0;
 
-  while (packets > _maxAllowedPackets &&
+  while ((packets > _maxAllowedPackets || !withinSize) &&
       iteration < 7) {
 
     iteration++;
@@ -999,51 +2595,41 @@ _mediaMode = MediaMode.image;
         "RECOMPRESS iteration=$iteration "
         "dimension=$dimension targetKb=$targetKb");
 
-    try {
-      final native =
-          await _codec2Channel.invokeMethod<
-              Map<dynamic, dynamic>>(
-        "compressImageCv2",
-        {
-          "path": file.path,
-          "maxDimension": dimension,
-          "targetSizeKb": targetKb,
-          "minQuality": _minQuality,
-          "maxQuality": _maxQuality,
-          "format": _nativeImageFormat,
-        },
-      );
+    result = await _compressSenderImage(
+      file: file,
+      maxDimension: dimension,
+      targetSizeKb: targetKb,
+    );
 
-      final bytes = native?["bytes"];
+    packets =
+        _estimatePacketCount(result.bytes.length);
+    withinSize =
+        result.bytes.isNotEmpty &&
+        result.bytes.length <= targetBytes;
 
-      if (bytes is Uint8List &&
-          bytes.isNotEmpty) {
-
-        result = _CompressedImageResult(
-          bytes: bytes,
-          extension: "webp",
-        );
-
-        packets =
-            _estimatePacketCount(bytes.length);
-
-        _log(
-            "AFTER recompress packets=$packets bytes=${bytes.length}");
-      }
-    } catch (e) {
-      _log("adaptive compression error $e");
-      break;
-    }
+    _log(
+        "AFTER recompress packets=$packets bytes=${result.bytes.length} withinSize=$withinSize");
   }
 
   _log(
-      "FINAL packets=$packets bytes=${result.bytes.length}");
+      "FINAL packets=$packets bytes=${result.bytes.length} withinSize=$withinSize");
 
   return result;
 }
   Future<_CompressedImageResult> _compressReceiverImageWithCv2(
     Uint8List bytes,
   ) async {
+    try {
+      final whatsappBytes = await _whatsappStyleOptimizeBytes(bytes);
+      if (whatsappBytes.isNotEmpty) {
+        _log("receiver whatsapp-style compression success bytes=${whatsappBytes.length}");
+        return _CompressedImageResult(bytes: whatsappBytes, extension: "avif");
+      }
+    } catch (e) {
+      _log("receiver whatsapp-style compression failed: $e");
+    }
+
+    _log("receiver compression fallback to cv2");
     try {
       final nativeCompressed = await _codec2Channel.invokeMethod<Map<dynamic, dynamic>>(
         "compressImageBytesCv2",
@@ -1069,12 +2655,10 @@ _mediaMode = MediaMode.image;
         );
       }
     } catch (e) {
-      _log("receiver cv2 compression failed: $e");
+      _log("receiver cv2 fallback compression failed: $e");
     }
 
-    _log("receiver compression fallback to Dart AVIF pipeline");
-    final fallback = await _whatsappStyleOptimizeBytes(bytes);
-    return _CompressedImageResult(bytes: fallback, extension: "avif");
+    return _CompressedImageResult(bytes: Uint8List(0), extension: "avif");
   }
 
   Future<void> transmitImageBytes(
@@ -1100,6 +2684,7 @@ _mediaMode = MediaMode.image;
       "status": "pending",
       "fromUser": "ME",
       "isImage": 1,
+      "conversationId": _conversationId,
       "retryCount": 0,
       "lastAttempt": 0
     });
@@ -1107,7 +2692,11 @@ _mediaMode = MediaMode.image;
 
     _isSendingMedia = true;
     try {
-      await _sendImageChunks(id: id, bytes: bytes);
+      await _sendImageChunks(
+        id: id,
+        bytes: bytes,
+        extension: extension,
+      );
     } catch (_) {
       _log("transmitImageBytes failed id=$id");
       await DatabaseService.updateStatus(id, "failed");
@@ -1119,104 +2708,271 @@ _mediaMode = MediaMode.image;
     }
   }
 
-  Future<void> _sendImageChunks({
+  Future<void> _sendImageStartPacket({
+    required String id,
+    required int total,
+    required String extension,
+  }) async {
+    final header = BytesBuilder(copy: false)
+      ..add(_string8(id))
+      ..add(_u16Bytes(total))
+      ..add(_string8(extension));
+    await _writeMediaTransportPacket(
+      _buildTransportPacket(
+        type: _packetImageStart,
+        header: header.takeBytes(),
+      ),
+    );
+  }
+
+  Future<void> _sendImageChunkPacket({
+    required String id,
+    required int seq,
+    required int total,
+    required Uint8List chunk,
+  }) async {
+    final header = BytesBuilder(copy: false)
+      ..add(_string8(id))
+      ..add(_u16Bytes(seq))
+      ..add(_u16Bytes(total))
+      ..add(_u32Bytes(_crc32(chunk)));
+    await _writeMediaTransportPacket(
+      _buildTransportPacket(
+        type: _packetImageChunk,
+        header: header.takeBytes(),
+        payload: chunk,
+      ),
+    );
+  }
+
+  Future<void> _sendImageDonePacket({
+    required String id,
+    required int total,
+    required int imageCrc,
+  }) async {
+    _sentImageDoneTotal[id] = total;
+    _sentImageDoneCrc[id] = imageCrc;
+    final header = BytesBuilder(copy: false)
+      ..add(_string8(id))
+      ..add(_u16Bytes(total))
+      ..add(_u32Bytes(imageCrc));
+    await _writeMediaTransportPacket(
+      _buildTransportPacket(
+        type: _packetImageDone,
+        header: header.takeBytes(),
+      ),
+    );
+  }
+
+  Future<void> _sendImageCackPacket({
+    required String id,
+    required int seq,
+  }) async {
+    final header = BytesBuilder(copy: false)
+      ..add(_string8(id))
+      ..add(_u16Bytes(seq));
+    await _writeMediaTransportPacket(
+      _buildTransportPacket(type: _packetImageCack, header: header.takeBytes()),
+    );
+  }
+
+  Future<void> _sendImageCnakPacket({
+    required String id,
+    required int seq,
+  }) async {
+    final header = BytesBuilder(copy: false)
+      ..add(_string8(id))
+      ..add(_u16Bytes(seq));
+    await _writeMediaTransportPacket(
+      _buildTransportPacket(type: _packetImageCnak, header: header.takeBytes()),
+    );
+  }
+  Future<void> _sendImageCnakBatchPacket({
+    required String id,
+    required List<int> seqs,
+  }) async {
+    if (seqs.isEmpty) return;
+    await _writeMediaTransportPacket(
+      _buildTransportPacket(
+        type: _packetImageCnakBatch,
+        header: _string8(id),
+        payload: _u16ListBytes(seqs),
+      ),
+    );
+  }
+
+  Future<void> _sendImageDackPacket(String id) async {
+    await _writeMediaTransportPacket(
+      _buildTransportPacket(
+        type: _packetImageDack,
+        header: _string8(id),
+      ),
+    );
+  }
+  Future<void> _sendAudioCnakBatchPacket({
+    required String id,
+    required List<int> seqs,
+  }) async {
+    if (seqs.isEmpty) return;
+    await _writeMediaTransportPacket(
+      _buildTransportPacket(
+        type: _packetAudioCnakBatch,
+        header: _string8(id),
+        payload: _u16ListBytes(seqs),
+      ),
+    );
+  }
+
+  Future<void> _sendImageChunksLegacy({
     required String id,
     required List<int> bytes,
+    String extension = "avif",
   }) async {
     if (targetChar == null) {
       _log("sendImageChunks skipped: targetChar null id=$id");
       return;
     }
 
-    const int maxPacket = 180;
-    const int headerEst = 30;
-    const int chunkSize = maxPacket - headerEst; // 150 base64 chars
-    const int maxChunkRetry = 5;
-    final b64 = base64Encode(bytes);
-    final chunks = <String>[];
-    for (int i = 0; i < b64.length; i += chunkSize) {
-      final end = (i + chunkSize > b64.length) ? b64.length : i + chunkSize;
-      chunks.add(b64.substring(i, end));
+    const int chunkSize = _imageChunkSizeBytes;
+    const Duration interChunkDelay = Duration(milliseconds: 100);
+    final chunks = <Uint8List>[];
+    for (int i = 0; i < bytes.length; i += chunkSize) {
+      final end = (i + chunkSize > bytes.length) ? bytes.length : i + chunkSize;
+      chunks.add(Uint8List.fromList(bytes.sublist(i, end)));
     }
     final total = chunks.length;
-    _log("sendImageChunks start id=$id bytes=${bytes.length} b64=${b64.length} total=$total");
+    _log("sendImageChunks start id=$id bytes=${bytes.length} total=$total");
     _isSendingMedia = true;
-    _txImageChunks[id] = chunks;
-    _mediaChunkSize[id] = chunkSize; // kept for diagnostics
-    _mediaTotalChunks[id] = total;
-    _mediaChunkType[id] = "IMG_CHUNK_RAW";
 
     try {
-      await _writeRawLine("I|IMG_START|$id|$total");
+      await _sendImageStartPacket(id: id, total: total, extension: extension);
 
       for (int i = 0; i < total; i++) {
         final chunk = chunks[i];
+        await _sendImageChunkPacket(
+          id: id,
+          seq: i,
+          total: total,
+          chunk: chunk,
+        );
+        _log("img chunk sent id=$id seq=$i bytes=${chunk.length}");
 
-        bool chunkDelivered = false;
-        for (int attempt = 1; attempt <= maxChunkRetry; attempt++) {
-          final key = "$id:$i";
-          if (_earlyChunkAcks.remove(key)) {
-  _log("img early ack consumed");
-  chunkDelivered = true;
-  break;
-}
-          final completer = Completer<void>();
-          _chunkAckWaiters[key] = completer;
-
-          await _writeRawLine("I|IMG_CHUNK|$id|$i|$chunk");
-
-          try {
-            await completer.future.timeout(const Duration(seconds: 3));
-            chunkDelivered = true;
-            _log("img chunk ack id=$id seq=$i attempt=$attempt");
-            break;
-          } catch (_) {
-            _log("img chunk timeout id=$id seq=$i attempt=$attempt");
-          } finally {
-            if (_chunkAckWaiters[key] == completer) {
-              _chunkAckWaiters.remove(key);
-            }
-          }
-        }
-
-        if (!chunkDelivered) {
-          _log("img chunk delivery failed id=$id seq=$i");
-          await DatabaseService.updateStatus(id, "failed");
-          _loadMessagesFromDB();
-          _txImageChunks.remove(id);
-          _mediaChunkSize.remove(id);
-          _mediaTotalChunks.remove(id);
-          _mediaChunkType.remove(id);
-          return;
-        }
-
-        await Future.delayed(const Duration(milliseconds: 20));
+        await Future.delayed(interChunkDelay);
       }
 
+      final imageCrc = _crc32(bytes);
       final doneCompleter = Completer<void>();
       _doneAckWaiters[id] = doneCompleter;
-      await _writeRawLine("I|IMG_DONE|$id|$total");
-      await Future.delayed(const Duration(milliseconds: 150));
+      await _sendImageDonePacket(id: id, total: total, imageCrc: imageCrc);
+      _log("img done sent id=$id total=$total crc=$imageCrc");
 
       try {
-        await doneCompleter.future.timeout(const Duration(seconds: 6));
+        await doneCompleter.future.timeout(const Duration(seconds: 12));
         _log("img done ack id=$id");
         await DatabaseService.updateStatus(id, "delivered");
       } catch (_) {
         _log("img done ack timeout id=$id");
-        _txImageChunks.remove(id);
-        _mediaChunkSize.remove(id);
-        _mediaTotalChunks.remove(id);
-        _mediaChunkType.remove(id);
+        await DatabaseService.updateStatus(id, "failed");
       } finally {
         if (_doneAckWaiters[id] == doneCompleter) {
           _doneAckWaiters.remove(id);
         }
       }
+
       _loadMessagesFromDB();
     } finally {
       _log("sendImageChunks end id=$id");
       _isSendingMedia = false;
+    }
+  }
+
+  Future<void> _sendImageChunks({
+    required String id,
+    required List<int> bytes,
+    String extension = "avif",
+  }) async {
+    if (targetChar == null) {
+      _log("sendImageChunks skipped: targetChar null id=$id");
+      return;
+    }
+
+    const int chunkSize = _imageChunkSizeBytes;
+    const Duration interChunkDelay = Duration(milliseconds: 100);
+    final chunks = <Uint8List>[];
+    for (int i = 0; i < bytes.length; i += chunkSize) {
+      final end = (i + chunkSize > bytes.length) ? bytes.length : i + chunkSize;
+      chunks.add(Uint8List.fromList(bytes.sublist(i, end)));
+    }
+    final total = chunks.length;
+    _log("sendImageChunks start id=$id bytes=${bytes.length} total=$total");
+    _isSendingMedia = true;
+
+    try {
+      await _sendImageStartPacket(id: id, total: total, extension: extension);
+
+      for (int i = 0; i < total; i++) {
+        final chunk = chunks[i];
+        await _sendImageChunkPacket(
+          id: id,
+          seq: i,
+          total: total,
+          chunk: chunk,
+        );
+        _log("img chunk sent id=$id seq=$i bytes=${chunk.length}");
+        await Future.delayed(interChunkDelay);
+      }
+
+      final imageCrc = _crc32(bytes);
+      final doneCompleter = Completer<void>();
+      _doneAckWaiters[id] = doneCompleter;
+      await _sendImageDonePacket(id: id, total: total, imageCrc: imageCrc);
+      _log("img done sent id=$id total=$total crc=$imageCrc");
+
+      try {
+        await doneCompleter.future.timeout(const Duration(seconds: 12));
+        _log("img done ack id=$id");
+        await DatabaseService.updateStatus(id, "delivered");
+      } catch (_) {
+        _log("img done ack timeout id=$id");
+        await DatabaseService.updateStatus(id, "failed");
+      } finally {
+        if (_doneAckWaiters[id] == doneCompleter) {
+          _doneAckWaiters.remove(id);
+        }
+      }
+
+      _loadMessagesFromDB();
+    } finally {
+      _log("sendImageChunks end id=$id");
+      _isSendingMedia = false;
+    }
+  }
+
+  Future<bool> _resendImageDoneOnly(String id) async {
+    final total = _sentImageDoneTotal[id];
+    final imageCrc = _sentImageDoneCrc[id];
+    if (total == null || imageCrc == null) {
+      _log("img done-only retry skipped id=$id reason=missing-cache");
+      return false;
+    }
+
+    final doneCompleter = Completer<void>();
+    _doneAckWaiters[id] = doneCompleter;
+    await _sendImageDonePacket(id: id, total: total, imageCrc: imageCrc);
+    _log("img done-only retry sent id=$id total=$total crc=$imageCrc");
+
+    try {
+      await doneCompleter.future.timeout(const Duration(seconds: 8));
+      _log("img done-only ack id=$id");
+      await DatabaseService.updateStatus(id, "delivered");
+      return true;
+    } catch (_) {
+      _log("img done-only ack timeout id=$id");
+      return false;
+    } finally {
+      if (_doneAckWaiters[id] == doneCompleter) {
+        _doneAckWaiters.remove(id);
+      }
     }
   }
 
@@ -1252,8 +3008,7 @@ _mediaMode = MediaMode.image;
 
     _clearPttBuffers("start_audio_recording");
     await _transportCooldown();
-    await _codec2Channel.invokeMethod(
-        "stopRealtimePlayback");
+    await _audioStabilizationCooldown();
 
     final dir =
         await getApplicationDocumentsDirectory();
@@ -1276,7 +3031,7 @@ _mediaMode = MediaMode.image;
     _recordStopTimer?.cancel();
 
     _recordStopTimer =
-        Timer(const Duration(seconds: 15), () {
+        Timer(const Duration(seconds: 7), () {
       if (_isRecordingAudio) {
         stopAudioRecordingAndSend();
       }
@@ -1298,6 +3053,7 @@ _mediaMode = MediaMode.image;
 }
 
   Future<void> stopAudioRecordingAndSend() async {
+  if (!await _ensurePeerSelected()) return;
 
   if (!_isRecordingAudio) {
     _log("stopAudioRecordingAndSend skipped: not recording");
@@ -1355,7 +3111,8 @@ _mediaMode = MediaMode.image;
     await file.writeAsBytes(await wavFile.readAsBytes());
 
     final wavBytes = await file.readAsBytes();
-    final pcmBytes = _extractPcmFromWav(wavBytes);
+    final rawPcmBytes = _extractPcmFromWav(wavBytes);
+    final pcmBytes = _enhanceRecordedTxPcm(rawPcmBytes);
     final codec2Bytes =
     await _codec2Encode(pcmBytes);
     if (codec2Bytes.isEmpty) {
@@ -1371,6 +3128,7 @@ _mediaMode = MediaMode.image;
       "status": "pending",
       "fromUser": "ME",
       "isImage": 2,
+      "conversationId": _conversationId,
       "retryCount": 0,
       "lastAttempt": 0
     });
@@ -1386,6 +3144,35 @@ _mediaMode = MediaMode.image;
 
   Uint8List _extractPcmFromWav(Uint8List wavBytes) {
     if (wavBytes.length <= 44) return Uint8List(0);
+
+    if (ascii.decode(wavBytes.sublist(0, 4), allowInvalid: true) != "RIFF" ||
+        ascii.decode(wavBytes.sublist(8, 12), allowInvalid: true) != "WAVE") {
+      return Uint8List.sublistView(wavBytes, 44);
+    }
+
+    final bd = ByteData.sublistView(wavBytes);
+    int offset = 12;
+
+    while (offset + 8 <= wavBytes.length) {
+      final chunkId =
+          ascii.decode(wavBytes.sublist(offset, offset + 4), allowInvalid: true);
+      final chunkSize = bd.getUint32(offset + 4, Endian.little);
+      final dataStart = offset + 8;
+
+      if (chunkId == "data") {
+        if (dataStart >= wavBytes.length) return Uint8List(0);
+        final end = dataStart + chunkSize;
+        if (end > wavBytes.length) {
+          return Uint8List.sublistView(wavBytes, dataStart);
+        }
+        return Uint8List.sublistView(wavBytes, dataStart, end);
+      }
+
+      final next = dataStart + chunkSize + (chunkSize.isOdd ? 1 : 0);
+      if (next <= offset) break;
+      offset = next;
+    }
+
     return Uint8List.sublistView(wavBytes, 44);
   }
 
@@ -1457,24 +3244,80 @@ _mediaMode = MediaMode.image;
   
 
   Future<void> _writeRawLine(String line) async {
-    final payload = utf8.encode("$line\n");
-    _writeQueue = _writeQueue.then((_) async {
-      if (targetChar == null) {
-        _log("writeRawLine skipped: targetChar null");
-        return;
+    try {
+      final parts = line.split("|");
+      if (parts.length < 2) return;
+
+      final domain = parts[0];
+      final type = parts[1];
+
+      if (domain == "T") {
+        if (type == "ACK" || type == "CNAK") {
+          final packetType = type == "ACK" ? _packetTextAck : _packetTextCnak;
+          await _writeTransportPacket(
+            _buildTransportPacket(
+              type: packetType,
+              header: _string8(parts[2]),
+            ),
+          );
+          return;
+        }
+      } else if (domain == "A") {
+        if (type == "CHUNK" && parts.length >= 7) {
+          final id = parts[2];
+          final seq = int.parse(parts[3]);
+          final total = int.parse(parts[4]);
+          final crc = int.parse(parts[5]);
+          final payload = Uint8List.fromList(base64Decode(parts.sublist(6).join("|")));
+          final header = BytesBuilder(copy: false)
+            ..add(_string8(id))
+            ..add(_u16Bytes(seq))
+            ..add(_u16Bytes(total))
+            ..add(_u32Bytes(crc));
+          await _writeMediaTransportPacket(
+            _buildTransportPacket(
+              type: _packetAudioChunk,
+              header: header.takeBytes(),
+              payload: payload,
+            ),
+          );
+          return;
+        }
+        if (type == "DONE" && parts.length >= 5) {
+          final header = BytesBuilder(copy: false)
+            ..add(_string8(parts[2]))
+            ..add(_u16Bytes(int.parse(parts[3])))
+            ..add(_u32Bytes(int.parse(parts[4])));
+          await _writeMediaTransportPacket(
+            _buildTransportPacket(type: _packetAudioDone, header: header.takeBytes()),
+          );
+          return;
+        }
+        if ((type == "CACK" || type == "CNAK") && parts.length >= 4) {
+          final packetType = type == "CACK" ? _packetAudioCack : _packetAudioCnak;
+          final header = BytesBuilder(copy: false)
+            ..add(_string8(parts[2]))
+            ..add(_u16Bytes(int.parse(parts[3])));
+          await _writeMediaTransportPacket(
+            _buildTransportPacket(type: packetType, header: header.takeBytes()),
+          );
+          return;
+        }
+        if (type == "DACK" && parts.length >= 3) {
+          await _writeMediaTransportPacket(
+            _buildTransportPacket(type: _packetAudioDack, header: _string8(parts[2])),
+          );
+          return;
+        }
       }
-      await targetChar!.write(
-        payload,
-        withoutResponse: false,
-      );
-      _log("tx raw=$line");
-    }).catchError((e) {
+
+      _log("writeRawLine unsupported binary mapping: $line");
+    } catch (e) {
       _log("writeRawLine error: $e");
-    });
-    await _writeQueue;
+    }
   }
 
-  Future<void> _sendMediaChunks({
+  Future<void> _sendMediaChunksLegacy({
     required String id,
     required List<int> bytes,
     required String chunkType,
@@ -1485,16 +3328,12 @@ _mediaMode = MediaMode.image;
       return;
     }
 
-    const int chunkSize=120;
+    const int chunkSize = 60;
+    const int maxChunkRetry = 0;
 
-    const int maxChunkRetry = 5;
     final total = (bytes.length / chunkSize).ceil();
     _log("sendMediaChunks start id=$id type=$chunkType done=$doneType bytes=${bytes.length} total=$total");
     _isSendingMedia = true;
-    _mediaCache[id] = bytes;
-    _mediaChunkSize[id] = chunkSize;
-    _mediaTotalChunks[id] = total;
-    _mediaChunkType[id] = chunkType;
 
     try {
       for (int i = 0; i < total; i++) {
@@ -1528,9 +3367,8 @@ _mediaMode = MediaMode.image;
   final completer = Completer<void>();
   _chunkAckWaiters[key] = completer;
 
-  await _writeRawLine(
-    "A|CHUNK|$id|$i|$total|${base64Encode(chunk)}"
-  );
+  final chunkCrc = _crc32(chunk);
+  await _writeRawLine("A|CHUNK|$id|$i|$total|$chunkCrc|${base64Encode(chunk)}");
 
   try {
     await completer.future
@@ -1565,6 +3403,7 @@ _mediaMode = MediaMode.image;
           _log("chunk delivery failed id=$id seq=$i");
           await DatabaseService.updateStatus(id, "failed");
           _loadMessagesFromDB();
+          _clearAckStateForId(id);
           _mediaCache.remove(id);
           _mediaChunkSize.remove(id);
           _mediaTotalChunks.remove(id);
@@ -1577,9 +3416,8 @@ _mediaMode = MediaMode.image;
 
       final doneCompleter = Completer<void>();
       _doneAckWaiters[id] = doneCompleter;
-      await _writeRawLine(
-"A|DONE|$id|$total"
-);
+      final mediaCrc = _crc32(bytes);
+      await _writeRawLine("A|DONE|$id|$total|$mediaCrc");
 
       try {
         await doneCompleter.future.timeout(const Duration(seconds: 6));
@@ -1587,6 +3425,7 @@ _mediaMode = MediaMode.image;
         await DatabaseService.updateStatus(id, "delivered");
       } catch (_) {
         _log("done ack timeout id=$id");
+        _clearAckStateForId(id);
         _mediaCache.remove(id);
         _mediaChunkSize.remove(id);
         _mediaTotalChunks.remove(id);
@@ -1612,8 +3451,11 @@ _mediaMode = MediaMode.image;
 
     if (targetChar == null || !isReady) return;
     if (_isSendingMedia) return;
+    if ((_selectedPeerId ?? widget.initialPeerId) == null) return;
 
-    final pending = await DatabaseService.getPendingMessages();
+    final pending = await DatabaseService.getPendingMessagesForConversation(
+      _conversationId,
+    );
     if (pending.isEmpty) return;
 
     final msg = pending.first;
@@ -1649,20 +3491,33 @@ _mediaMode = MediaMode.image;
 }
 Future<void> resendText(String id, String text, int timestamp) async {
   _log("resendText id=$id");
-
-  await _writeRawLine(
-    "T|MSG|$id|$timestamp|$text"
+  await _sendTextWithCrc(
+    id: id,
+    timestamp: timestamp,
+    text: text,
   );
 }
-  Future<void> resendImage(String id, String path) async {
+Future<void> resendImage(String id, String path) async {
   _log("resendImage id=$id path=$path");
+
+  if (await _resendImageDoneOnly(id)) {
+    _loadMessagesFromDB();
+    return;
+  }
 
   final file = File(path);
   if (!file.existsSync()) return;
 
   final bytes = await file.readAsBytes();
+  final dot = path.lastIndexOf('.');
+  final extension =
+      (dot >= 0 && dot + 1 < path.length) ? path.substring(dot + 1).toLowerCase() : "bin";
   try {
-    await _sendImageChunks(id: id, bytes: bytes);
+    await _sendImageChunks(
+      id: id,
+      bytes: bytes,
+      extension: extension,
+    );
   } catch (_) {
     _log("resendImage failed id=$id");
     await DatabaseService.updateStatus(id, "failed");
@@ -1672,13 +3527,102 @@ Future<void> resendText(String id, String text, int timestamp) async {
   }
 }
 
-  Future<void> resendAudio(String id, String path) async {
+  Future<void> _sendMediaChunks({
+    required String id,
+    required List<int> bytes,
+    required String chunkType,
+    required String doneType,
+  }) async {
+    if (targetChar == null) {
+      _log("sendMediaChunks skipped: targetChar null id=$id");
+      return;
+    }
+
+    const int chunkSize = 60;
+    final total = (bytes.length / chunkSize).ceil();
+    _log("sendMediaChunks start id=$id type=$chunkType done=$doneType bytes=${bytes.length} total=$total");
+    _isSendingMedia = true;
+
+    try {
+      for (int i = 0; i < total; i++) {
+        int start = i * chunkSize;
+        int end = start + chunkSize;
+        if (end > bytes.length) end = bytes.length;
+        final chunk = bytes.sublist(start, end);
+        final chunkCrc = _crc32(chunk);
+        await _writeRawLine("A|CHUNK|$id|$i|$total|$chunkCrc|${base64Encode(chunk)}");
+        _log("audio chunk sent id=$id seq=$i bytes=${chunk.length}");
+        await Future.delayed(const Duration(milliseconds: 20));
+      }
+
+      final doneCompleter = Completer<void>();
+      _doneAckWaiters[id] = doneCompleter;
+      final mediaCrc = _crc32(bytes);
+      _sentAudioDoneTotal[id] = total;
+      _sentAudioDoneCrc[id] = mediaCrc;
+      await _writeRawLine("A|DONE|$id|$total|$mediaCrc");
+      _log("audio done sent id=$id total=$total crc=$mediaCrc");
+
+      try {
+        await doneCompleter.future.timeout(const Duration(seconds: 12));
+        _log("audio final dack id=$id");
+        await DatabaseService.updateStatus(id, "delivered");
+      } catch (_) {
+        _log("audio final dack timeout id=$id");
+        await DatabaseService.updateStatus(id, "failed");
+      } finally {
+        if (_doneAckWaiters[id] == doneCompleter) {
+          _doneAckWaiters.remove(id);
+        }
+      }
+
+      _loadMessagesFromDB();
+    } finally {
+      _log("sendMediaChunks end id=$id");
+      _isSendingMedia = false;
+    }
+  }
+
+  Future<bool> _resendAudioDoneOnly(String id) async {
+    final total = _sentAudioDoneTotal[id];
+    final mediaCrc = _sentAudioDoneCrc[id];
+    if (total == null || mediaCrc == null) {
+      _log("audio done-only retry skipped id=$id reason=missing-cache");
+      return false;
+    }
+
+    final doneCompleter = Completer<void>();
+    _doneAckWaiters[id] = doneCompleter;
+    await _writeRawLine("A|DONE|$id|$total|$mediaCrc");
+    _log("audio done-only retry sent id=$id total=$total crc=$mediaCrc");
+
+    try {
+      await doneCompleter.future.timeout(const Duration(seconds: 8));
+      _log("audio done-only dack id=$id");
+      await DatabaseService.updateStatus(id, "delivered");
+      return true;
+    } catch (_) {
+      _log("audio done-only dack timeout id=$id");
+      return false;
+    } finally {
+      if (_doneAckWaiters[id] == doneCompleter) {
+        _doneAckWaiters.remove(id);
+      }
+    }
+  }
+
+Future<void> resendAudio(String id, String path) async {
   _log("resendAudio id=$id path=$path");
+  if (await _resendAudioDoneOnly(id)) {
+    _loadMessagesFromDB();
+    return;
+  }
   final file = File(path);
   if (!file.existsSync()) return;
 
   final wavBytes = await file.readAsBytes();
-  final pcmBytes = _extractPcmFromWav(wavBytes);
+  final rawPcmBytes = _extractPcmFromWav(wavBytes);
+  final pcmBytes = _enhanceRecordedTxPcm(rawPcmBytes);
   final bytes = await _codec2Encode(pcmBytes);
   if (bytes.isEmpty) {
     _log("resendAudio failed id=$id codec2 empty");
@@ -1718,6 +3662,7 @@ Future<void> resendText(String id, String text, int timestamp) async {
       for (final id in staleImageIds) {
         _imageBuffer.remove(id);
         _imageTotal.remove(id);
+        _imageExtension.remove(id);
         _imageLastSeenMs.remove(id);
         if (_activeIncomingImageId == id) {
           _activeIncomingImageId = null;
@@ -1729,19 +3674,18 @@ Future<void> resendText(String id, String text, int timestamp) async {
     });
   }
 
-  Future<void> _onImageComplete(String id, List<int> fullBytes) async {
+  Future<void> _onImageComplete(
+    String id,
+    List<int> fullBytes, {
+    String extension = "bin",
+  }) async {
     _log("onImageComplete id=$id bytes=${fullBytes.length}");
     final alreadySaved = await DatabaseService.messageExists(id);
     if (alreadySaved) return;
-
-    final optimized = await _compressReceiverImageWithCv2(
-      Uint8List.fromList(fullBytes),
-    );
-    if (optimized.bytes.isEmpty) return;
     final dir = await getApplicationDocumentsDirectory();
-    final file = File("${dir.path}/$id.${optimized.extension}");
-    await file.writeAsBytes(optimized.bytes);
-    _log("image saved id=$id path=${file.path} bytes=${optimized.bytes.length}");
+    final file = File("${dir.path}/$id.$extension");
+    await file.writeAsBytes(fullBytes);
+    _log("image saved id=$id path=${file.path} bytes=${fullBytes.length}");
 
     await DatabaseService.insertMessage({
       "id": id,
@@ -1749,172 +3693,205 @@ Future<void> resendText(String id, String text, int timestamp) async {
       "timestamp": DateTime.now().millisecondsSinceEpoch,
       "status": "delivered",
       "fromUser": "REMOTE",
-      "isImage": 1
+      "isImage": 1,
+      "conversationId": _incomingConversationId,
     });
 
-    await NotificationService.instance.showMessage(
-      title: widget.device.platformName.isEmpty
-          ? "Image received"
-          : widget.device.platformName,
-      body: "Image received",
-    );
+    await _notifyIncoming("Image received");
 
     _loadMessagesFromDB();
   }
 
   Future<void> _onNotifyData(List<int> data) async {
-  _log("notify bytes=${data.length}");
+    _log("notify bytes=${data.length}");
+    _incomingPacketBuffer.addAll(data);
 
-  _incomingBuffer +=
-      utf8.decode(data, allowMalformed: true);
+    while (true) {
+      if (_incomingPacketBuffer.length < _transportPrefixBytes) {
+        break;
+      }
 
-  while (true) {
+      if (_incomingPacketBuffer[0] != _transportMagicLo ||
+          _incomingPacketBuffer[1] != _transportMagicHi) {
+        _incomingPacketBuffer.removeAt(0);
+        continue;
+      }
 
-    final newline =
-      _incomingBuffer.indexOf('\n');
+      final headerLen = _incomingPacketBuffer[4];
+      final payloadLen = _incomingPacketBuffer[5] | (_incomingPacketBuffer[6] << 8);
+      final totalLen = _transportPrefixBytes + headerLen + payloadLen;
+      if (totalLen > 8192) {
+        _log("dropping oversized transport packet total=$totalLen");
+        _incomingPacketBuffer.clear();
+        break;
+      }
+      if (_incomingPacketBuffer.length < totalLen) {
+        break;
+      }
 
-  /// wait until FULL frame exists
-  if (newline <= 0) break;
-
-  final frame =
-      _incomingBuffer.substring(0, newline);
-
-  _incomingBuffer =
-      _incomingBuffer.substring(newline + 1);
-
-  final line = frame.trim();
-
-  if (line.isEmpty) continue;
-
-  await _dispatchFrame(line);
-
-
+      final packetBytes = Uint8List.fromList(_incomingPacketBuffer.sublist(0, totalLen));
+      _incomingPacketBuffer.removeRange(0, totalLen);
+      final packet = _decodeTransportPacket(packetBytes);
+      if (packet == null) {
+        continue;
+      }
+      await _dispatchTransportPacket(packet);
+    }
   }
 
-  /// safety cleanup
-  if (_incomingBuffer.length > 10000) {
-    _log(
-        "dropping oversized partial buffer size=${_incomingBuffer.length}");
-    _incomingBuffer = "";
+  Future<void> _handleImageStartBinary({
+    required String id,
+    required int total,
+    required String extension,
+  }) async {
+    if (id.isEmpty || total <= 0) return;
+    _markImageActivity("recv_img_start");
+    _activeIncomingImageId = id;
+    _imageBuffer[id] = List.generate(total, (_) => Uint8List(0));
+    _imageTotal[id] = total;
+    _imageExtension[id] = extension.isEmpty ? "bin" : extension;
+    _imageLastSeenMs[id] = DateTime.now().millisecondsSinceEpoch;
+    _imagePendingDoneCrc.remove(id);
+    _log("IMG_START id=$id total=$total ext=$extension");
   }
-}
+
+  Future<void> _handleImageChunkBinary({
+    required String id,
+    required int seq,
+    required int total,
+    required int expectedCrc,
+    required Uint8List payload,
+  }) async {
+    _log("IMG_CHUNK recv id=$id seq=$seq total=$total bytes=${payload.length} expectedCrc=$expectedCrc");
+    if (id.isEmpty || total <= 0 || seq < 0 || seq >= total) return;
+    final actualCrc = _crc32(payload);
+    if (actualCrc != expectedCrc) {
+      _log("img chunk crc mismatch id=$id seq=$seq expected=$expectedCrc actual=$actualCrc");
+      return;
+    }
+
+    final alreadySaved = await DatabaseService.messageExists(id);
+    if (alreadySaved) {
+      _log("IMG_CHUNK already saved id=$id seq=$seq");
+      await _sendImageDackPacket(id);
+      _log("img dack re-sent from duplicate chunk id=$id seq=$seq");
+      return;
+    }
+
+    _imageBuffer.putIfAbsent(id, () => List.generate(total, (_) => Uint8List(0)));
+    if (_imageBuffer[id]!.length != total) {
+      _imageBuffer[id] = List.generate(total, (_) => Uint8List(0));
+    }
+    _imageTotal[id] = total;
+    _imageLastSeenMs[id] = DateTime.now().millisecondsSinceEpoch;
+
+    if (_imageBuffer[id]![seq].isEmpty) {
+      _imageBuffer[id]![seq] = Uint8List.fromList(payload);
+    }
+
+    _log("IMG_CHUNK stored id=$id seq=$seq");
+    await _tryFinalizePendingImage(id);
+  }
+
+  Future<void> _tryFinalizePendingImage(String id) async {
+    final expectedCrc = _imagePendingDoneCrc[id];
+    final total = _imageTotal[id];
+    final chunks = _imageBuffer[id];
+    if (expectedCrc == null || total == null || chunks == null) return;
+    if (chunks.length != total || chunks.any((chunk) => chunk.isEmpty)) return;
+
+    final full = <int>[];
+    for (final chunk in chunks) {
+      full.addAll(chunk);
+    }
+
+    final actualCrc = _crc32(full);
+    if (actualCrc != expectedCrc) {
+      _log("img finalize crc mismatch id=$id expected=$expectedCrc actual=$actualCrc");
+      return;
+    }
+
+    _imagePendingDoneCrc.remove(id);
+    _imageBuffer.remove(id);
+    _imageTotal.remove(id);
+    final ext = _imageExtension.remove(id) ?? "bin";
+    _imageLastSeenMs.remove(id);
+    if (_activeIncomingImageId == id) {
+      _activeIncomingImageId = null;
+    }
+    _markImageActivity("recv_img_done");
+
+    await _onImageComplete(id, full, extension: ext);
+    await _sendImageDackPacket(id);
+    _log("img dack sent id=$id");
+    _loadMessagesFromDB();
+  }
+
+  Future<void> _handleImageDoneBinary({
+    required String id,
+    required int total,
+    required int expectedCrc,
+  }) async {
+    if (id.isEmpty || total <= 0) return;
+    _log("IMG_DONE id=$id total=$total expectedCrc=$expectedCrc");
+    final alreadySaved = await DatabaseService.messageExists(id);
+    if (alreadySaved) {
+      await _sendImageDackPacket(id);
+      _log("img dack re-sent from duplicate done id=$id");
+      return;
+    }
+    if (!_imageBuffer.containsKey(id) || _imageBuffer[id]!.length != total) {
+      _log("img done ignored id=$id reason=missing-start");
+      return;
+    }
+    _imagePendingDoneCrc[id] = expectedCrc;
+
+    final missing = <int>[];
+    for (int i = 0; i < total; i++) {
+      if (_imageBuffer[id]![i].isEmpty) {
+        missing.add(i);
+      }
+    }
+
+    if (missing.isNotEmpty) {
+      _log("img done missing chunks id=$id missing=${missing.join(',')}");
+      return;
+    }
+    _log("img finalize ready id=$id convo=$_incomingConversationId");
+    await _tryFinalizePendingImage(id);
+  }
+
+  Future<void> _handleImageAckBinary({
+    required String id,
+    required int seq,
+  }) async {
+    _log("image app cack ignored id=$id seq=$seq");
+  }
+
+  Future<void> _handleImageCnakBinary({
+    required String id,
+    required int seq,
+  }) async {
+    _log("image app cnak ignored id=$id seq=$seq");
+  }
+  Future<void> _handleImageCnakBatchBinary({
+    required String id,
+    required List<int> seqs,
+  }) async {
+    _log("image app cnak batch ignored id=$id count=${seqs.length}");
+  }
+
+  Future<void> _handleImageDackBinary(String id) async {
+    _log("IMG_DACK recv id=$id");
+    final waiter = _doneAckWaiters[id];
+    if (waiter != null && !waiter.isCompleted) {
+      waiter.complete();
+      _log("img dack matched id=$id");
+    }
+  }
 
   Future<void> _handleImagePipePacket(String line) async {
-    final parts = line.split("|");
-    if (parts.isEmpty) return;
-    final type = parts[0];
-
-    if (type == "IMG_START") {
-      if (parts.length < 3) return;
-      final id = parts[1];
-      final total = int.tryParse(parts[2]);
-      if (id.isEmpty || total == null || total <= 0) return;
-      _activeIncomingImageId = id;
-      _imageBuffer[id] = List.generate(total, (_) => "");
-      _imageTotal[id] = total;
-      _imageLastSeenMs[id] = DateTime.now().millisecondsSinceEpoch;
-      _log("IMG_START id=$id total=$total");
-      return;
-    }
-
-    if (type == "IMG_CHUNK") {
-      if (parts.length < 4) return;
-      final id = parts[1];
-      final seq = int.tryParse(parts[2]);
-      final payload = parts[3];
-      if (id.isEmpty || seq == null) return;
-
-      final total = _imageTotal[id];
-      if (total == null || total <= 0 || seq < 0 || seq >= total) return;
-
-      final alreadySaved = await DatabaseService.messageExists(id);
-      if (alreadySaved) {
-        await _writeRawLine(
-"I|CACK|$id|$seq"
-);
-        return;
-      }
-
-      _imageBuffer.putIfAbsent(id, () => List.generate(total, (_) => ""));
-      if (_imageBuffer[id]!.length != total) {
-        _imageBuffer[id] = List.generate(total, (_) => "");
-      }
-      _imageLastSeenMs[id] = DateTime.now().millisecondsSinceEpoch;
-
-      if (_imageBuffer[id]![seq].isEmpty) {
-        _imageBuffer[id]![seq] = payload;
-      }
-
-      await _writeRawLine(
-  "I|CACK|$id|$seq"
-);
-      return;
-    }
-
-    if (type == "IMG_DONE") {
-      if (parts.length < 3) return;
-      final id = parts[1];
-      final total = int.tryParse(parts[2]);
-      if (id.isEmpty || total == null || total <= 0) return;
-
-      if (!_imageBuffer.containsKey(id) || _imageBuffer[id]!.length != total) {
-        return;
-      }
-
-      final missing = <int>[];
-      for (int i = 0; i < total; i++) {
-        if (_imageBuffer[id]![i].isEmpty) {
-          missing.add(i);
-        }
-      }
-
-      if (missing.isNotEmpty) {
-        final nowMs = DateTime.now().millisecondsSinceEpoch;
-        final retryMap = _cnakRetryCount.putIfAbsent(id, () => {});
-        final lastMap = _cnakLastMs.putIfAbsent(id, () => {});
-        for (final m in missing) {
-          final attempts = retryMap[m] ?? 0;
-          final last = lastMap[m] ?? 0;
-          if (attempts >= 3) continue;
-          if (nowMs - last < 500) continue;
-          await _writeRawLine(
-  "I|CNAK|$id|$m"
-);
-          retryMap[m] = attempts + 1;
-          lastMap[m] = nowMs;
-        }
-        return;
-      }
-
-      final b64 = _imageBuffer[id]!.join();
-      String padded = b64;
-      final mod = padded.length % 4;
-      if (mod != 0) {
-        padded += "=" * (4 - mod);
-      }
-
-      List<int> fullBytes;
-      try {
-        fullBytes = base64Decode(padded);
-      } catch (_) {
-        return;
-      }
-
-      _imageBuffer.remove(id);
-      _imageTotal.remove(id);
-      _imageLastSeenMs.remove(id);
-      if (_activeIncomingImageId == id) {
-        _activeIncomingImageId = null;
-      }
-      _cnakRetryCount.remove(id);
-      _cnakLastMs.remove(id);
-
-      await _onImageComplete(id, fullBytes);
-      await _writeRawLine(
-"I|DACK|$id"
-);
-      _loadMessagesFromDB();
-    }
+    _log("legacy string image packet ignored: $line");
   }
 
  
@@ -1923,13 +3900,16 @@ Future<void> resendText(String id, String text, int timestamp) async {
   // LOAD FROM DATABASE
   // ===============================
 
-  Future<void> _playAudio(String path) async {
-    await _audioPlayer.stop();
-    await _audioPlayer.play(DeviceFileSource(path));
+ Future<void> _loadMessagesFromDB() async {
+  if ((_selectedPeerId ?? widget.initialPeerId) == null) {
+    if (!mounted) return;
+    setState(() {
+      chatMessages.clear();
+    });
+    return;
   }
 
- Future<void> _loadMessagesFromDB() async {
-  final data = await DatabaseService.getAllMessages();
+  final data = await DatabaseService.getMessagesForConversation(_conversationId);
   _log("loadMessages count=${data.length}");
 
   if (!mounted) return;
@@ -1953,7 +3933,6 @@ Future<void> resendText(String id, String text, int timestamp) async {
             isMe: msg["fromUser"] == "ME",
             time: DateTime.fromMillisecondsSinceEpoch(msg["timestamp"]),
             status: msg["status"],
-            onPlayAudio: isAudio ? () => _playAudio(msg["text"]) : null,
           ),
         ),
       );
@@ -2017,8 +3996,14 @@ Future<void> resendText(String id, String text, int timestamp) async {
     });
 
     try {
-      await widget.device.connect(autoConnect: false).catchError((_) {});
-      _log("device connect attempted");
+      final state = await widget.device.connectionState.first;
+      if (state != BluetoothConnectionState.connected) {
+        await widget.device.connect(autoConnect: false);
+        _ownsConnection = true;
+        _log("device connect attempted");
+      } else {
+        _log("device already connected, reusing existing link");
+      }
       await widget.device.requestMtu(247);
       _log("mtu requested 247");
       
@@ -2042,6 +4027,7 @@ Future<void> resendText(String id, String text, int timestamp) async {
               });
 
               if (mounted) setState(() => isReady = true);
+              _markGatewayMediaReady(source: "ble_connect");
               _log("target characteristic ready uuid=${char.uuid}");
             }
           }
@@ -2057,6 +4043,7 @@ Future<void> resendText(String id, String text, int timestamp) async {
   // ===============================
 
   Future<void> sendMessage() async {
+    if (!await _ensurePeerSelected()) return;
 
     if (targetChar == null || controller.text.trim().isEmpty) {
       _log("sendMessage skipped hasChar=${targetChar != null} empty=${controller.text.trim().isEmpty}");
@@ -2086,12 +4073,15 @@ Future<void> resendText(String id, String text, int timestamp) async {
       
       "timestamp": message["ts"],
       "status": "pending",
-      "fromUser": "ME"
+      "fromUser": "ME",
+      "conversationId": _conversationId,
     });
 
-    await _writeRawLine(
-"T|MSG|$id|${message["ts"]}|$trimmed"
-);
+    await _sendTextWithCrc(
+      id: id,
+      timestamp: message["ts"] as int,
+      text: trimmed,
+    );
     _log("sendMessage id=$id textLen=${trimmed.length}");
 
     _loadMessagesFromDB();
@@ -2104,12 +4094,20 @@ Future<void> resendText(String id, String text, int timestamp) async {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.people_alt_outlined),
+            onPressed: isReady ? _openPeerPicker : null,
+          ),
+        ],
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(widget.device.platformName),
             Text(
-              isReady ? "Ready to Transmit" : "Syncing...",
+              _selectedPeerId != null
+                  ? "Peer ${_selectedPeerName ?? _selectedPeerId} • ${isReady ? "Ready" : "Syncing..."}"
+                  : (isReady ? "Select LoRa peer" : "Syncing..."),
               style: TextStyle(
                 fontSize: 12,
                 color: isReady ? Colors.green : Colors.red,
@@ -2137,139 +4135,6 @@ Future<void> resendText(String id, String text, int timestamp) async {
     );
   }
 
-  Future<void> _toggleRealtimeTalk() async {
-    if (_isRealtimeTalking) {
-      await _stopRealtimeTalk();
-    } else {
-      await _startRealtimeTalk();
-    }
-  }
-
-  Future<void> _startRealtimeTalk() async {
-    if (!_canStart(MediaMode.ptt)) {
-  _log("ptt blocked by mode=$_mediaMode");
-  return;
-}
-  await _resetMedia();
-  _mediaMode = MediaMode.ptt;
-
-  try {
-
-    if (_isRealtimeTalking ||
-        _isRecordingAudio ||
-        !isReady ||
-        targetChar == null) {
-
-      _log(
-        "startRealtimeTalk skipped "
-        "talking=$_isRealtimeTalking "
-        "recording=$_isRecordingAudio "
-        "isReady=$isReady "
-        "hasChar=${targetChar != null}"
-      );
-      return;
-    }
-
-    if (!await _audioRecorder.hasPermission()) {
-      _log("startRealtimeTalk skipped: no recorder permission");
-      return;
-    }
-    await _transportCooldown();
-    await _writeRawLine(
-  "R|RT_START"
-);
-
-/// ============================
-/// RADIO + CODEC WARMUP
-/// ============================
-
-await Future.delayed(
-    const Duration(milliseconds: 180));
-
-for (int i = 0; i < 3; i++) {
-  final silent =
-      await _codec2Encode(_silentPcmFrame());
-
-  if (silent.isNotEmpty) {
-  await _writeRawLine(
-    "R|RT_AUDIO|${base64Encode(silent)}"
-  );
-}
-
-  await Future.delayed(
-      const Duration(milliseconds: 20));
-}
-    final stream =
-        await _audioRecorder.startStream(
-      const RecordConfig(
-        encoder: AudioEncoder.pcm16bits,
-        sampleRate: 8000,
-        numChannels: 1,
-      ),
-    );
-
-    _realtimePttSubscription =
-        stream.listen((chunk) async {
-
-      final encoded =
-          await _codec2Encode(
-              Uint8List.fromList(chunk));
-
-      if (encoded.isEmpty) return;
-
-      await _writeRawLine(
-  "R|RT_AUDIO|${base64Encode(encoded)}"
-);
-    });
-
-    if (mounted) {
-      setState(() =>
-          _isRealtimeTalking = true);
-    }
-
-    _log("startRealtimeTalk started");
-
-  } finally {
-
-    /// ✅ stay in PTT only if really active
-    if (!_isRealtimeTalking) {
-      _mediaMode = MediaMode.idle;
-    }
-  }
-}
-
-  Future<void> _stopRealtimeTalk() async {
-
-  if (!_isRealtimeTalking) {
-    _log("stopRealtimeTalk skipped: not active");
-    return;
-  }
-
-  try {
-
-    await _realtimePttSubscription?.cancel();
-    _realtimePttSubscription = null;
-
-    await _audioRecorder.stop();
-
-    await _writeRawLine(
-"R|RT_STOP"
-);
-
-    if (mounted) {
-      setState(() =>
-          _isRealtimeTalking = false);
-    }
-
-    _log("stopRealtimeTalk completed");
-
-  } finally {
-
-    /// ✅ always unlock media system
-    _mediaMode = MediaMode.idle;
-  }
-}
-
   Widget _buildInputArea() {
     return Container(
       padding: const EdgeInsets.all(12),
@@ -2293,7 +4158,7 @@ for (int i = 0; i < 3; i++) {
                         await startAudioRecording();
                       }
                     : null,
-                onLongPressEnd: (isReady && !_isRealtimeTalking)
+                onLongPressEnd: isReady
                     ? (_) async {
                         _log("mic long-press end");
                         await stopAudioRecordingAndSend();
@@ -2307,14 +4172,6 @@ for (int i = 0; i < 3; i++) {
                     size: 28,
                   ),
                 ),
-              ),
-              IconButton(
-                icon: Icon(_isRealtimeTalking ? Icons.hearing_disabled : Icons.record_voice_over),
-                color: _isRealtimeTalking ? Colors.orange : null,
-                onPressed:
-    (isReady &&
-     (_mediaMode == MediaMode.idle ||
-      _mediaMode == MediaMode.ptt)) ? _toggleRealtimeTalk : null,
               ),
             Expanded(
               child: TextField(
@@ -2355,7 +4212,6 @@ class MessageBubble extends StatelessWidget {
   final bool isMe;
   final DateTime time;
   final String status;
-  final VoidCallback? onPlayAudio;
 
   const MessageBubble({
     required this.content,
@@ -2364,7 +4220,6 @@ class MessageBubble extends StatelessWidget {
     required this.isMe,
     required this.time,
     required this.status,
-    this.onPlayAudio,
     super.key,
   });
 
@@ -2410,24 +4265,9 @@ class MessageBubble extends StatelessWidget {
         ),
       );
     } else if (isAudio) {
-      messageWidget = InkWell(
-        onTap: onPlayAudio,
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.play_circle_fill,
-              color: isMe ? Colors.white : Colors.black87,
-            ),
-            const SizedBox(width: 8),
-            Text(
-              "Audio Message",
-              style: TextStyle(
-                color: isMe ? Colors.white : Colors.black87,
-              ),
-            ),
-          ],
-        ),
+      messageWidget = AudioMessagePlayer(
+        path: content,
+        isMe: isMe,
       );
     } else {
       messageWidget = Text(
@@ -2497,6 +4337,140 @@ class MessageBubble extends StatelessWidget {
   }
 }
 
+class AudioMessagePlayer extends StatefulWidget {
+  final String path;
+  final bool isMe;
+
+  const AudioMessagePlayer({
+    required this.path,
+    required this.isMe,
+    super.key,
+  });
+
+  @override
+  State<AudioMessagePlayer> createState() => _AudioMessagePlayerState();
+}
+
+class _AudioMessagePlayerState extends State<AudioMessagePlayer> {
+  late final AudioPlayer _player;
+  StreamSubscription<Duration>? _durationSub;
+  StreamSubscription<Duration>? _positionSub;
+  StreamSubscription<PlayerState>? _stateSub;
+  Duration _duration = Duration.zero;
+  Duration _position = Duration.zero;
+  bool _isPlaying = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _player = AudioPlayer();
+
+    _durationSub = _player.onDurationChanged.listen((d) {
+      if (!mounted) return;
+      setState(() => _duration = d);
+    });
+
+    _positionSub = _player.onPositionChanged.listen((p) {
+      if (!mounted) return;
+      setState(() => _position = p);
+    });
+
+    _stateSub = _player.onPlayerStateChanged.listen((state) {
+      if (!mounted) return;
+      final playing = state == PlayerState.playing;
+      setState(() => _isPlaying = playing);
+      if (state == PlayerState.completed) {
+        setState(() => _position = Duration.zero);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _durationSub?.cancel();
+    _positionSub?.cancel();
+    _stateSub?.cancel();
+    _player.dispose();
+    super.dispose();
+  }
+
+  Future<void> _togglePlay() async {
+    if (_isPlaying) {
+      await _player.pause();
+      return;
+    }
+    if (_position > Duration.zero && _position < _duration) {
+      await _player.resume();
+    } else {
+      await _player.play(DeviceFileSource(widget.path));
+    }
+  }
+
+  String _format(Duration d) {
+    final totalSeconds = d.inSeconds;
+    final m = totalSeconds ~/ 60;
+    final s = totalSeconds % 60;
+    return "${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}";
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final color = widget.isMe ? Colors.white : Colors.black87;
+    final maxMs = _duration.inMilliseconds;
+    final posMs = _position.inMilliseconds.clamp(0, maxMs == 0 ? 1 : maxMs);
+    final progress = maxMs == 0 ? 0.0 : posMs / maxMs;
+
+    return SizedBox(
+      width: 210,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              InkWell(
+                onTap: _togglePlay,
+                child: Icon(
+                  _isPlaying ? Icons.pause_circle_filled : Icons.play_circle_fill,
+                  color: color,
+                  size: 30,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                _isPlaying ? "Playing" : "Audio Message",
+                style: TextStyle(
+                  color: color,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          LinearProgressIndicator(
+            value: progress,
+            minHeight: 4,
+            backgroundColor:
+                widget.isMe ? Colors.white24 : Colors.black12,
+            valueColor: AlwaysStoppedAnimation<Color>(
+              widget.isMe ? Colors.white : Colors.blue,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            "${_format(_position)} / ${_format(_duration)}",
+            style: TextStyle(
+              color: widget.isMe ? Colors.white70 : Colors.black54,
+              fontSize: 11,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _CompressedImageResult {
   final Uint8List bytes;
   final String extension;
@@ -2504,6 +4478,18 @@ class _CompressedImageResult {
   const _CompressedImageResult({
     required this.bytes,
     required this.extension,
+  });
+}
+
+class _TextTxCacheEntry {
+  final int timestamp;
+  final String text;
+  final int crc;
+
+  const _TextTxCacheEntry({
+    required this.timestamp,
+    required this.text,
+    required this.crc,
   });
 }
 
