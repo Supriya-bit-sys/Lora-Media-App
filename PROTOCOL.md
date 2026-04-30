@@ -1,32 +1,41 @@
-# LoRa Voice App Protocol
-
-This document defines the intended architecture and packet protocol for the app, BLE gateways, and LoRa server.
+# LoRa Media App Protocol
 
 ## 1. System Roles
 
 - `Phone app`
   Sends and receives raw binary transport packets over BLE.
-- `BLE gateway Heltec`
-  Bridges phone BLE traffic to LoRa, performs encryption/decryption, chunking, ACK handling, and peer session setup.
+- `Heltec1 gateway`
+  BLE/LoRa client gateway running `lib/heltec1.ino`, using node ID `1`.
+- `Heltec2 gateway`
+  BLE/LoRa client gateway running `lib/heltec2.ino`, using node ID `2`.
 - `LoRa server Heltec`
-  Registers gateways, tracks presence, answers discovery and key requests, and relays opaque encrypted peer traffic.
+  Runs `lib/server.ino`, registers gateways, tracks presence, answers discovery and key requests, and relays opaque encrypted peer traffic.
+
+Heltec1 and Heltec2 both bridge phone BLE traffic to LoRa, perform encryption/decryption, handle chunking and ACKs, and set up peer sessions.
+
+In this document, `sender` means whichever gateway starts a message, and `receiver` means the selected peer gateway for that message. Heltec1 and Heltec2 can be described by either role depending on message direction.
 
 ## 2. Trust Model
 
 - BLE between phone and gateway is raw binary and is not encrypted.
 - Encryption starts at the Heltec gateway.
 - Server traffic is encrypted between gateway and server after registration.
-- Peer message traffic is end-to-end encrypted between sender gateway and receiver gateway.
+- Peer message traffic is end-to-end encrypted between Heltec1 and Heltec2.
 - The server relays peer ciphertext and should not need to decrypt peer message content.
 
 ## 3. Registration And Identity
 
-Each gateway has:
+Each Heltec gateway has:
 
 - `nodeId`
 - `name`
 - `publicKey`
 - `privateKey`
+
+Configured identities:
+
+- Heltec1: `nodeId = 1`, `name = Heltec_Sender`, sketch `lib/heltec1.ino`
+- Heltec2: `nodeId = 2`, `name = Heltec_Receiver`, sketch `lib/heltec2.ino`
 
 On first boot or after flash:
 
@@ -48,7 +57,7 @@ Notes:
 Flow:
 
 1. Phone scans nearby BLE devices.
-2. Phone connects to one gateway.
+2. Phone connects to Heltec1 or Heltec2 over BLE.
 3. Phone sends gateway register/bootstrap command over BLE.
 4. Gateway registers with server if needed.
 5. Phone asks gateway to discover LoRa peers.
@@ -64,75 +73,27 @@ Flow:
 
 Receiver behavior:
 
-- A receiver gateway accepts secure peer packets for the currently selected and key-synced peer.
+- The receiving Heltec gateway accepts secure peer packets for the currently selected and key-synced peer.
 - In the current implementation, one secure chat route is active at a time on a gateway.
 - Receiver phone does not need to connect to sender phone.
-- Receiver phone only needs BLE connection to its own gateway.
+- Receiver phone only needs BLE connection to its own Heltec gateway.
 
 ## 5. End-To-End Message Path
 
 For text, image, and audio:
 
 1. Phone creates a raw binary transport packet.
-2. Phone writes the transport packet to its gateway over BLE.
+2. Phone writes the transport packet to its connected Heltec gateway over BLE.
 3. Gateway validates packet CRC.
 4. Gateway splits the transport packet into LoRa frames.
 5. Gateway encrypts peer payload using the selected peer session key.
 6. Gateway wraps encrypted peer payload for server relay.
 7. Server forwards the opaque encrypted peer packet.
-8. Receiver gateway decrypts peer payload.
-9. Receiver gateway reassembles LoRa frames into one transport packet.
-10. Receiver gateway notifies its phone over BLE with the raw binary transport packet.
+8. Peer Heltec gateway decrypts peer payload.
+9. Peer Heltec gateway reassembles LoRa frames into one transport packet.
+10. Peer Heltec gateway notifies its phone over BLE with the raw binary transport packet.
 11. Receiver phone validates CRC, reassembles message data if needed, and stores only when complete.
 
-## 6. BLE Transport Packet
-
-Phone and gateway communicate using one binary transport format.
-
-The gateway treats app transport packet types as opaque raw-binary payloads. It validates, chunks, encrypts, relays, decrypts, reassembles, and notifies, but it does not interpret text/image/audio semantics.
-
-### Packet Layout
-
-- `magicLo` : 1 byte
-- `magicHi` : 1 byte
-- `version` : 1 byte
-- `type` : 1 byte
-- `headerLen` : 1 byte
-- `payloadLen` : 2 bytes, little-endian
-- `crc32` : 4 bytes, little-endian
-- `header` : `headerLen` bytes
-- `payload` : `payloadLen` bytes
-
-### CRC Scope
-
-CRC32 is computed over:
-
-- `version`
-- `type`
-- `headerLen`
-- `payloadLen`
-- `header`
-- `payload`
-
-### BLE Chunking
-
-- Max BLE notify/write chunk: about `240` bytes
-- A transport packet may span multiple BLE chunks.
-- BLE is treated as lossless.
-- Reassembly is done before packet decoding.
-
-## 7. LoRa Frame Format
-
-Each transport packet is split into LoRa frames.
-
-### Frame Layout
-
-- `frameMagic` : 1 byte
-- `frameId` : 2 bytes, little-endian
-- `chunkIndex` : 1 byte
-- `totalChunks` : 1 byte
-- `payloadLen` : 1 byte
-- `payload` : up to `80` bytes
 
 Rules:
 
@@ -146,8 +107,8 @@ Two ACK layers are required.
 
 ### LoRa Frame ACK
 
-- Receiver gateway sends ACK for every LoRa frame.
-- Sender gateway retries on timeout.
+- Receiving Heltec gateway sends ACK for every LoRa frame.
+- Sending Heltec gateway retries on timeout.
 - This handles lossy LoRa transport.
 
 ### Message Completion ACK
@@ -283,8 +244,8 @@ Used for:
 
 Method:
 
-- sender gateway derives peer session key from selected peer public key
-- receiver gateway derives the same key from sender public key context
+- Sending Heltec gateway derives peer session key from selected peer public key.
+- Receiving Heltec gateway derives the same key from sender public key context.
 
 ## 12. Server Responsibilities
 
@@ -335,19 +296,3 @@ Suggested logical packet families:
   `IMAGE_START`, `IMAGE_CHUNK`, `IMAGE_DONE`, `IMAGE_CACK`, `IMAGE_CNAK`, `IMAGE_DACK`
 - audio:
   `AUDIO_START`, `AUDIO_CHUNK`, `AUDIO_DONE`, `AUDIO_CACK`, `AUDIO_CNAK`, `AUDIO_DACK`
-
-## 16. Final Agreed Architecture
-
-This project should follow these final rules:
-
-- raw binary over BLE
-- no phone-to-gateway BLE encryption
-- encryption only at Heltec layer
-- binary transport packets with CRC
-- 240-byte BLE chunking
-- 80-byte LoRa framing
-- per-frame ACK on LoRa
-- final message completion ACK
-- server-mediated relay for peer traffic
-- server-signed public key distribution
-- DB insert only after full validation

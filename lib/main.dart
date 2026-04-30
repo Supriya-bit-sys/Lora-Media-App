@@ -394,7 +394,7 @@ class _ScanScreenState extends State<ScanScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text("LoRa-BLE Gateway")),
+      appBar: AppBar(title: const Text("Heltec Gateways")),
       body: Column(
         children: [
           LinearProgressIndicator(value: _isScanning ? null : 0),
@@ -427,7 +427,7 @@ class _ScanScreenState extends State<ScanScreen> {
       ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: _isScanning ? null : _startScan,
-        label: Text(_isScanning ? "Scanning..." : "Search Devices"),
+        label: Text(_isScanning ? "Scanning..." : "Search Heltec"),
         icon: const Icon(Icons.bluetooth_searching),
       ),
     );
@@ -713,7 +713,7 @@ class _GatewayPeerScreenState extends State<GatewayPeerScreen> {
     if (!mounted) return;
     if (peers.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("No LoRa peers found in range")),
+        const SnackBar(content: Text("No Heltec peers found in range")),
       );
     }
   }
@@ -744,7 +744,7 @@ class _GatewayPeerScreenState extends State<GatewayPeerScreen> {
   @override
   Widget build(BuildContext context) {
     final gatewayName = widget.device.platformName.isEmpty
-        ? "LoRa Gateway"
+        ? "Heltec Gateway"
         : widget.device.platformName;
     return Scaffold(
       appBar: AppBar(
@@ -770,13 +770,13 @@ class _GatewayPeerScreenState extends State<GatewayPeerScreen> {
               children: [
                 Text(
                   _selectedPeerId == null
-                      ? "No LoRa peer selected"
+                      ? "No Heltec peer selected"
                       : "Current peer: ${_selectedPeerName ?? "Peer $_selectedPeerId"}",
                   style: const TextStyle(fontWeight: FontWeight.w600),
                 ),
                 const SizedBox(height: 6),
                 Text(
-                  _isReady ? "Gateway connected" : "Connecting to gateway...",
+                  _isReady ? "Heltec connected" : "Connecting to Heltec...",
                   style: TextStyle(
                     color: _isReady ? Colors.green.shade700 : Colors.orange.shade700,
                   ),
@@ -791,7 +791,7 @@ class _GatewayPeerScreenState extends State<GatewayPeerScreen> {
               child: FilledButton.icon(
                 onPressed: _isReady && !_isDiscovering ? _discoverAndRefresh : null,
                 icon: const Icon(Icons.radar),
-                label: Text(_isDiscovering ? "Discovering..." : "Discover LoRa Peers"),
+                label: Text(_isDiscovering ? "Discovering..." : "Discover Heltec Peers"),
               ),
             ),
           ),
@@ -800,8 +800,8 @@ class _GatewayPeerScreenState extends State<GatewayPeerScreen> {
                 ? Center(
                     child: Text(
                       _isDiscovering
-                          ? "Searching for nearby LoRa peers..."
-                          : "Tap discover to find peers in LoRa range.",
+                          ? "Searching for nearby Heltec peers..."
+                          : "Tap discover to find Heltec peers in LoRa range.",
                     ),
                   )
                 : ListView.separated(
@@ -1060,7 +1060,7 @@ bool _canStart(MediaMode mode) {
   }
   String _notificationTitle() {
     final name = widget.device.platformName.trim();
-    return name.isEmpty ? "LoRa Chat" : name;
+    return name.isEmpty ? "Heltec Chat" : name;
   }
   Future<void> _notifyIncoming(String body) async {
     await NotificationService.instance.showMessage(
@@ -1940,7 +1940,7 @@ List<String> _getAllChatImages() {
     }
     if (!mounted) return false;
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text("Select a LoRa peer first")),
+      const SnackBar(content: Text("Select a Heltec peer first")),
     );
     return false;
   }
@@ -1950,7 +1950,7 @@ List<String> _getAllChatImages() {
     if (!mounted) return;
     if (peers.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text("No attached LoRa peers found")),
+        const SnackBar(content: Text("No attached Heltec peers found")),
       );
       return;
     }
@@ -3913,7 +3913,6 @@ Future<void> resendAudio(String id, String path) async {
   _log("loadMessages count=${data.length}");
 
   if (!mounted) return;
-
   setState(() {
     chatMessages.clear();
 
@@ -4107,7 +4106,7 @@ Future<void> resendAudio(String id, String path) async {
             Text(
               _selectedPeerId != null
                   ? "Peer ${_selectedPeerName ?? _selectedPeerId} • ${isReady ? "Ready" : "Syncing..."}"
-                  : (isReady ? "Select LoRa peer" : "Syncing..."),
+                  : (isReady ? "Select Heltec peer" : "Syncing..."),
               style: TextStyle(
                 fontSize: 12,
                 color: isReady ? Colors.green : Colors.red,
